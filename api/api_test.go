@@ -1,6 +1,7 @@
 package api_test
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -93,5 +94,40 @@ func TestUI(t *testing.T) {
 	}
 	if strings.Contains(w.Body.String(), "/workflow/workflow/") || strings.Contains(w.Body.String(), "/workflow/logs/") {
 		t.Fatal("flowchart still uses the old URL scheme")
+	}
+}
+
+func TestLeaseFieldsAreHiddenAndReadOnly(t *testing.T) {
+	st := newStores(t)
+	h := api.NewRouter(st)
+	id := uuid.New().String()
+	// a client trying to pre-claim a workflow on create
+	w := do(t, h, "POST", "/workflow", "", `{"id":"`+id+`","name":"w","claimedBy":"me","leaseUntil":"2999-01-01T00:00:00Z"}`)
+	if w.Code != 201 {
+		t.Fatalf("create: %d %s", w.Code, w.Body)
+	}
+	check := func(body string) {
+		t.Helper()
+		if strings.Contains(body, "claimedBy") || strings.Contains(body, "leaseUntil") {
+			t.Fatalf("lease fields leaked: %s", body)
+		}
+	}
+	check(w.Body.String())
+	// ...and on update
+	w = do(t, h, "PUT", "/workflow/"+id, "", `{"claimedBy":"me","name":"renamed"}`)
+	if w.Code != 200 {
+		t.Fatalf("update: %d %s", w.Code, w.Body)
+	}
+	check(w.Body.String())
+	check(do(t, h, "GET", "/workflow/"+id, "", "").Body.String())
+	check(do(t, h, "GET", "/workflow", "", "").Body.String())
+	check(do(t, h, "GET", "/workflow/"+id+"/full", "", "").Body.String())
+	// neither client write took effect: the stored workflow is unclaimed
+	stored, err := st.Workflows.Get(context.Background(), uuid.MustParse(id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.ClaimedBy != "" || stored.LeaseUntil == nil || stored.LeaseUntil.Year() > 1971 {
+		t.Fatalf("client set lease fields: %q %v", stored.ClaimedBy, stored.LeaseUntil)
 	}
 }

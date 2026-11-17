@@ -110,18 +110,19 @@ func (w *workflowEngineTaskRunner) Run(workflow Workflow) error {
 			"Initiating run of child workflow",
 			log.D{"task": w.task.Key(), "parent workflow": workflow.GetId(), "child workflow": workflow.GetId()},
 		)
-		if workflowFinishedChannel == nil {
-			// I think this shouldn't ever happen
-			// (that is, we'll only get here if a parent workflow has initialized the monitor)
-			// But we are bypassing that mechanism here, so just in case code changes elsewhere,
-			// I am making sure the done channel is initialized
-			log.Main.Warning(
-				"Child workflow initializing workflow finished channel",
-				log.D{"task": w.task.Key(), "parent workflow": workflow.GetId(), "child workflow": workflow.GetId()},
-			)
-			workflowFinishedChannel = make(chan Workflow)
+		// run the child inline on the parent's monitor, under its own lease
+		mon := monitorOf(workflow)
+		impl, ok := wkfl.(*wkflImpl)
+		if mon == nil || !ok {
+			return fmt.Errorf("no monitor available to run child workflow %s", payload.WorkflowId)
 		}
-		runWorkflow(wkfl)
+		if got, ce := claim(impl.Wkfl.Id, mon.ID, mon.LeaseTTL); ce != nil {
+			return ce
+		} else if !got {
+			return fmt.Errorf("child workflow %s is being run by another monitor", payload.WorkflowId)
+		}
+		impl.mon, impl.owner = mon, mon.ID
+		mon.runWorkflow(impl)
 		wkfl, we = GetWorkflow(payload.WorkflowId)
 		if we != nil {
 			return fmt.Errorf("unable to reload child workflow after run completed. %s", we.Error())
@@ -145,4 +146,11 @@ func (w *workflowEngineTaskRunner) Run(workflow Workflow) error {
 
 func (w *workflowEngineTaskRunner) SetTask(t WorkflowTask) {
 	w.task = t
+}
+
+func monitorOf(w Workflow) *Monitor {
+	if mo, ok := w.(interface{ monitor() *Monitor }); ok {
+		return mo.monitor()
+	}
+	return nil
 }

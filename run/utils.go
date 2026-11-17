@@ -150,7 +150,12 @@ func SaveTask(t *model.Task) error {
 
 // NB: SaveWorkflow, SaveTask, and SaveData are exported because it's handy
 // for creating mock workflows in unit tests
-func SaveWorkflow(w *model.Workflow) error {
+func SaveWorkflow(w *model.Workflow) error { return saveWorkflow(w, "") }
+
+// saveWorkflow saves a workflow. With a non-empty owner the save is fenced:
+// it only happens if owner still holds the workflow's lease, otherwise
+// ErrLeaseLost.
+func saveWorkflow(w *model.Workflow, owner string) error {
 	if len(w.Tasks) > 0 {
 		//make sure these tasks can be ordered before we save any of them
 		if e := orderTasks(w.Tasks); e != nil {
@@ -183,6 +188,7 @@ func SaveWorkflow(w *model.Workflow) error {
 	ctx := context.Background()
 	if w.Id == uuid.Nil {
 		w.Id = uuid.New()
+		_ = w.ValidateCreate() // starts unclaimed
 		created, e := db().Workflows.Create(ctx, w)
 		if e != nil {
 			w.Id = uuid.Nil
@@ -191,8 +197,12 @@ func SaveWorkflow(w *model.Workflow) error {
 		w.Id = created.Id
 		return nil
 	}
-	_, e := db().Workflows.Update(ctx, w.Id, store.PatchOf(w), nil)
-	return e
+	var cond interlocutor.Filter
+	if owner != "" {
+		cond = interlocutor.Filter{"claimedBy": owner}
+	}
+	_, e := db().Workflows.Update(ctx, w.Id, store.PatchOf(w), cond)
+	return fenced(e)
 }
 
 func getAvailableWorkflows(class string) ([]model.Workflow, error) {

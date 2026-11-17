@@ -532,7 +532,7 @@ func TestMonitorWorkflow(t *testing.T) {
 				NewRunWorkflow(loaded).GetMessage())
 		}
 		//make sure we're not currently monitoring this workflow. We shouldn't be
-		if hasCache(loaded.Id.String()) {
+		if theDefaultMonitor().hasCache(loaded.Id.String()) {
 			t.Errorf("We're still monitoring workflow %s in status %s even though we should be done",
 				loaded.Name,
 				loaded.Status)
@@ -615,7 +615,7 @@ func TestSimpleWorkflow(t *testing.T) {
 			t.Errorf("There should be an available workflow, but there, like wasn't")
 		}
 		//it should be in the monitor cache
-		if !hasCache(nodeps.Id.String()) {
+		if !theDefaultMonitor().hasCache(nodeps.Id.String()) {
 			t.Errorf("Workflow %s should be in the monitor cache, but it's not", nodeps.Id)
 		}
 
@@ -624,7 +624,7 @@ func TestSimpleWorkflow(t *testing.T) {
 			t.Error(e)
 		} else {
 			//we should no longer be monitoring
-			if hasCache(loaded.Id.String()) {
+			if theDefaultMonitor().hasCache(loaded.Id.String()) {
 				t.Errorf("Workflow %s should be removed from the monitor cache, but it's still there",
 					loaded.Id)
 			}

@@ -13,7 +13,7 @@ GoLambda / GithubLambda / CloudRun / CloudBuild / Hera executors, Argo "lambda" 
 
 ## Remaining
 1. **Authentication**: deliberately absent (anonymous + skip-authorize, documented in README). Decide whether to ship a reference Authenticate/Authorize.
-2. **Multiple monitors**: add `claimedBy`/`leaseUntil` and claim with a conditional `Store.Update` before running a workflow. Today: exactly one monitor per database.
+2. ~~Multiple monitors~~ done: per-workflow leases (`run/lease.go`), fenced writes, tests incl. two-monitor exactly-once and takeover. Not yet verified against Postgres or MongoDB (only SQLite); lease times are compared as UTC.
 3. **Package-level state in `run`** (`Init`, `MonitorId`, run cache, `Notifier`): fold into an `Engine` struct so tests and embedders can have several.
 4. **Monitor shutdown**: `MonitorWorkflows` has no stop; wire it to the server context.
 5. **Tag go-interlocutor** and drop the `replace` directives; then Dockerfile can build from the repo alone.

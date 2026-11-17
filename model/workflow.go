@@ -1,6 +1,10 @@
 package model
 
-import "github.com/google/uuid"
+import (
+	"time"
+
+	"github.com/google/uuid"
+)
 
 // A workflow is stored separately from its tasks and data so that each can be
 // updated independently while the workflow runs. You may submit a workflow with
@@ -21,6 +25,26 @@ type Workflow struct {
 	TaskIds   []uuid.UUID       `json:"taskIds" bson:"taskIds" yaml:"taskIds" gorm:"serializer:json"`
 	Data      DataMap           `json:"-" bson:"-" yaml:"data" gorm:"-"`
 	Tasks     []Task            `json:"-" bson:"-" yaml:"tasks" gorm:"-"`
+
+	// Lease fields belong to the run engine: whichever monitor holds an
+	// unexpired lease is the only one allowed to run this workflow. They are
+	// stored under real JSON names (the SQL store updates records by merging
+	// JSON) but are hidden from the REST API (see api.hideInternals), cannot be
+	// written through it, and are never part of a whole-record save
+	// (engine:"internal"; see store.PatchOf).
+	ClaimedBy  string     `json:"claimedBy,omitempty" bson:"claimedBy" yaml:"-" gorm:"index" validate:"woco" engine:"internal"`
+	LeaseUntil *time.Time `json:"leaseUntil,omitempty" bson:"leaseUntil" yaml:"-" gorm:"index" validate:"woco" engine:"internal"`
+}
+
+// Epoch is the lease time of a workflow nobody holds: always in the past.
+var Epoch = time.Unix(0, 0).UTC()
+
+// ValidateCreate is called by interlocutor on POST, and by the engine when it
+// creates a workflow. Workflows start unclaimed, whatever the client sent.
+func (w *Workflow) ValidateCreate() error {
+	e := Epoch
+	w.ClaimedBy, w.LeaseUntil = "", &e
+	return nil
 }
 
 func (w *Workflow) GetId() string { return w.Id.String() }

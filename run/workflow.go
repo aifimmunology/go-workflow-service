@@ -2,7 +2,9 @@ package run
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/aifimmunology/go-workflow-service/internal/conv"
@@ -50,6 +52,22 @@ type wkflImpl struct {
 	Wkfl  *model.Workflow `json:"workflow"`
 	Tasks []WorkflowTask  `json:"tasks"`
 	Data  *model.Data     `json:"data"`
+
+	mon   *Monitor    // the monitor running this workflow, if any
+	owner string      // set when we hold the workflow's lease: writes are fenced on it
+	lost  atomic.Bool // set when we discover we no longer hold the lease
+}
+
+func (w *wkflImpl) monitor() *Monitor { return w.mon }
+
+// Lost reports whether another monitor has taken this workflow over.
+func (w *wkflImpl) Lost() bool { return w.lost.Load() }
+
+func (w *wkflImpl) monitorID() string {
+	if w.mon == nil {
+		return ""
+	}
+	return w.mon.ID
 }
 
 func (w *wkflImpl) AddTask(t *model.Task) error {
@@ -197,7 +215,10 @@ func (w *wkflImpl) Save() {
 	} else {
 		w.Wkfl.DataId = id
 	}
-	if e := SaveWorkflow(w.Wkfl); e != nil {
+	if e := saveWorkflow(w.Wkfl, w.owner); e != nil {
+		if errors.Is(e, ErrLeaseLost) {
+			w.lost.Store(true)
+		}
 		log.Main.Error("Failed to save workflow.",
 			log.D{"error": e.Error(), "workflow": w.WorkflowName()})
 	}
@@ -228,13 +249,13 @@ func (w *wkflImpl) SetMessage(m string) {
 	log.Main.Info("Setting workflow message",
 		log.D{
 			"workflow": w.GetId(),
-			"monitor":  MonitorId,
+			"monitor":  w.monitorID(),
 			"message":  m,
 			"status":   w.GetStatus()})
 	w.Reload()
 	w.Wkfl.Messages = append(w.Wkfl.Messages,
 		model.WorkflowMessage{
-			Message:   fmt.Sprintf("%s via monitor %s", m, MonitorId),
+			Message:   fmt.Sprintf("%s via monitor %s", m, w.monitorID()),
 			Timestamp: time.Now()})
 	w.Save()
 }
@@ -278,6 +299,8 @@ func (w *wkflImpl) ToJSONBytes() ([]byte, error) {
 		return nil, fmt.Errorf("can't marshal workflow in map. %s", e.Error())
 	}
 	delete(container, "taskIds")
+	delete(container, "claimedBy")
+	delete(container, "leaseUntil")
 	container["data"] = w.GetOutput()
 	if tasks, e := w.WorkflowTasks(); e != nil {
 		return nil, e
@@ -325,7 +348,9 @@ func (w *wkflImpl) WorkflowTasks() ([]WorkflowTask, error) {
 				This bites me. Every. Single. Time.
 			*/
 			for idx := range tasks {
-				r = append(r, NewWorkflowTask(&tasks[idx]))
+				t := NewWorkflowTask(&tasks[idx]).(*workflowTaskImpl)
+				t.monitorID = w.monitorID()
+				r = append(r, t)
 			}
 			w.Tasks = r
 		}
@@ -335,6 +360,10 @@ func (w *wkflImpl) WorkflowTasks() ([]WorkflowTask, error) {
 
 func NewRunWorkflow(w *model.Workflow) *wkflImpl {
 	return &wkflImpl{Wkfl: w}
+}
+
+func (m *Monitor) newWorkflow(w *model.Workflow) *wkflImpl {
+	return &wkflImpl{Wkfl: w, mon: m}
 }
 
 func hardFailWorkflow(wkfl Workflow, e error) {

@@ -48,9 +48,23 @@ UI: `/ui/` and `/ui/flow/{id}`. Extra routes: `GET /workflow/{id}/full`, `GET /w
 
 ## Submitting workflows
 
-See `yaml/http.yaml`. The engine is `run.SubmitWorkflowFromYaml`. Run only one
-monitor per database: multiple monitors would run the same workflow twice
-(lease-based claiming is planned).
+See `yaml/http.yaml`. The engine is `run.SubmitWorkflowFromYaml`.
+
+## Running more than one monitor
+
+Any number of service instances (or monitors in one process) can share a
+database. A monitor must hold a **lease** on a workflow to run it: a claim
+(`claimedBy`) that expires (`leaseUntil`, 60 s, renewed every 20 s). Claiming is
+a single conditional store update, so when monitors race exactly one wins. If
+the owner crashes or stalls, the lease lapses and another monitor resumes the
+workflow (running tasks are re-monitored, not restarted); writes to the workflow
+by a monitor that has lost its lease are rejected. The lease fields are internal:
+they never appear in API responses and cannot be written through the API.
+
+Tasks are the unit of side effects, so make them idempotent where you can: a
+task that was mid-flight when its monitor stalled may be observed by two
+monitors briefly. SQLite is fine for several monitors inside one process; for
+several processes or machines use Postgres (`store.OpenGORM`) or MongoDB.
 
 ## Layout
 

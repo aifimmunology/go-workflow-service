@@ -15,6 +15,7 @@ import (
 
 	"github.com/aifimmunology/go-interlocutor"
 	"github.com/aifimmunology/go-workflow-service/model"
+	"github.com/aifimmunology/go-workflow-service/run"
 	"github.com/aifimmunology/go-workflow-service/store"
 )
 
@@ -37,9 +38,15 @@ func resource[T any](path string, s interlocutor.Store[T]) *interlocutor.Resourc
 }
 
 // NewRouter returns the CRUD router plus the diagram UI.
+//
+// It also points the run engine at s (the /full, /events and /logs routes read
+// through it). The engine holds one global store, so use one set of stores per
+// process until that state moves into an Engine value.
 func NewRouter(s *store.Stores) *interlocutor.Router {
+	run.Init(s)
 	rt := interlocutor.NewRouter(interlocutor.WithAPIInfo("go-workflow-service", "0.1.0"))
 	rt.Mount(resource[model.Workflow](WorkflowPath, s.Workflows).
+		Postprocess(hideInternals).
 		Handle("GET /{id}/full", workflowFull).
 		Handle("GET /{id}/events", workflowEvents))
 	rt.Mount(resource[model.Task](TaskPath, s.Tasks).
@@ -59,4 +66,10 @@ func page(name string, data any) http.HandlerFunc {
 			http.Error(w, "template error", http.StatusInternalServerError)
 		}
 	}
+}
+
+// hideInternals removes engine-owned fields from every workflow the API returns.
+func hideInternals(_ *http.Request, w *model.Workflow) error {
+	w.ClaimedBy, w.LeaseUntil = "", nil
+	return nil
 }

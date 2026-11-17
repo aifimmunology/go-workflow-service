@@ -53,6 +53,8 @@ type WorkflowTask interface {
 type workflowTaskImpl struct {
 	Task *model.Task `json:"task"`
 	Data *model.Data `json:"data"`
+
+	monitorID string // for messages: which monitor ran this
 }
 
 func (t *workflowTaskImpl) AlwaysRun() bool {
@@ -183,7 +185,7 @@ func (t *workflowTaskImpl) SetMessage(msg string) {
 	t.reload()
 	t.Task.Messages = append(
 		t.Task.Messages,
-		model.WorkflowMessage{Message: fmt.Sprintf("%s via monitor %s", msg, MonitorId), Timestamp: time.Now()},
+		model.WorkflowMessage{Message: fmt.Sprintf("%s via monitor %s", msg, t.monitorID), Timestamp: time.Now()},
 	)
 	t.Save()
 }

@@ -155,7 +155,7 @@ func TestSubmitWorkflowFromYaml_HTTP(t *testing.T) {
 	if payload.Headers["Authorization"] != "Bearer $WORKFLOW_SECRET_EXAMPLE_TOKEN" {
 		t.Errorf("secret reference was rewritten: %v", payload.Headers)
 	}
-	if hasCache(w.Id.String()) {
+	if theDefaultMonitor().hasCache(w.Id.String()) {
 		t.Errorf("paused workflow should not be in the running cache")
 	}
 }

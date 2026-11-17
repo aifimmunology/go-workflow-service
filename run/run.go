@@ -17,15 +17,47 @@ const (
 	taskRun     taskMode = "run"
 )
 
-var workflowFinishedChannel chan Workflow
+// Monitor finds runnable workflows, claims them with a lease and runs them.
+// Any number of monitors (in one process or many) may share a database;
+// leases make sure each workflow is run by one of them at a time.
+type Monitor struct {
+	ID    string // identifies this monitor in leases, logs and messages
+	Class string // only run workflows of this class; "" = all
 
-var workingCache map[string]any
+	LeaseTTL  time.Duration
+	Heartbeat time.Duration
 
-var cacheLock sync.Mutex
+	cache    map[string]struct{}
+	cacheMu  sync.Mutex
+	finished chan Workflow
+}
+
+// NewMonitor creates a monitor; call Run to start it.
+func NewMonitor(class string) *Monitor {
+	return &Monitor{
+		ID:        fmt.Sprintf("%s-%s", class, uuid.NewString()[:8]),
+		Class:     class,
+		LeaseTTL:  LeaseTTL,
+		Heartbeat: LeaseHeartbeat,
+		cache:     map[string]struct{}{},
+		finished:  make(chan Workflow),
+	}
+}
+
+// defaultMonitor is the monitor SubmitWorkflow hands new workflows to, set by
+// MonitorWorkflows.
+var (
+	defaultMonitor   *Monitor
+	defaultMonitorMu sync.Mutex
+)
+
+func theDefaultMonitor() *Monitor {
+	defaultMonitorMu.Lock()
+	defer defaultMonitorMu.Unlock()
+	return defaultMonitor
+}
 
 var pollInterval = time.Duration(10) * time.Second
-
-var MonitorId string
 
 type taskDone struct {
 	key     string
@@ -35,25 +67,34 @@ type taskDone struct {
 
 type taskMode string
 
+// MonitorWorkflows runs a monitor for class ("" = all classes) and registers
+// it as the default monitor. It never returns.
 func MonitorWorkflows(class string) {
-	MonitorId = fmt.Sprintf("%s-%d", class, time.Now().Unix())
+	m := NewMonitor(class)
+	defaultMonitorMu.Lock()
+	defaultMonitor = m
+	defaultMonitorMu.Unlock()
+	m.Run()
+}
+
+// Run polls for runnable workflows forever.
+func (m *Monitor) Run() {
+	class := m.Class
 	log.Main.Info("Workflow monitor starting",
-		log.D{"class": class, "identifier": MonitorId})
+		log.D{"class": class, "identifier": m.ID})
 
 	max := time.Duration(5) * time.Minute
 	backoff := pollInterval
 	chirp := time.NewTicker(5 * time.Minute)
 	start := time.Now()
-	workflowFinishedChannel = make(chan Workflow)
-
-	go workflowFinishedMonitor()
+	go m.workflowFinishedMonitor()
 
 	for {
 		select {
 		case <-chirp.C:
 			log.Main.Info("Workflow monitor heartbeat",
 				log.D{
-					"monitorId": MonitorId,
+					"monitorId": m.ID,
 					"uptime":    fmt.Sprintf("%.2f", time.Since(start).Seconds())})
 		default:
 			//do not chirp right now
@@ -67,29 +108,13 @@ func MonitorWorkflows(class string) {
 			}
 		} else {
 			launched := 0
-			for idx, workflow := range workflows {
+			for idx := range workflows {
 				backoff = pollInterval
-				runw := NewRunWorkflow(&workflows[idx])
-				if hasCache(workflow.Id.String()) {
-					//Workflow already monitored
-					continue
-				} else if workflow.Status == model.StatusSoftFailed && workflow.NoRetries {
-					log.Main.Info("Workflow set for no retries, hard-failing",
-						log.D{
-							"name": workflow.Name,
-							"id":   workflow.Id.String()})
-					hardFailWorkflow(runw, fmt.Errorf("no retries flag was set"))
-					continue
-				} else {
-					writeCache(workflow.Id.String())
-					log.Main.Info("Workflow monitor initiating run of workflow",
-						log.D{
-							"monitor":  MonitorId,
-							"workflow": workflow.Name,
-							"id":       workflow.Id,
-							"status":   workflow.Status})
+				if m.hasCache(workflows[idx].Id.String()) {
+					continue //already running here
+				}
+				if m.launch(&workflows[idx]) {
 					launched += 1
-					go runWorkflow(runw)
 				}
 			}
 			if launched == 0 {
@@ -102,6 +127,38 @@ func MonitorWorkflows(class string) {
 	}
 }
 
+// launch claims a workflow and, if the claim succeeds, starts running it.
+// It reports whether this monitor took the workflow.
+func (m *Monitor) launch(w *model.Workflow) bool {
+	if ok, err := claim(w.Id, m.ID, m.LeaseTTL); err != nil {
+		log.Main.Error("could not claim workflow", log.D{"workflow": w.Id, "error": err.Error()})
+		return false
+	} else if !ok {
+		return false //another monitor has it
+	}
+	// we hold the lease now; look at the workflow as it is now, not as it was polled
+	loaded, err := loadWorkflow(w.Id)
+	runw := m.newWorkflow(loaded)
+	if err != nil || (loaded.Status != model.StatusReady && loaded.Status != model.StatusRunning &&
+		loaded.Status != model.StatusSoftFailed) {
+		release(w.Id, m.ID)
+		return false
+	}
+	runw.owner = m.ID
+	if loaded.Status == model.StatusSoftFailed && loaded.NoRetries {
+		log.Main.Info("Workflow set for no retries, hard-failing",
+			log.D{"name": loaded.Name, "id": loaded.Id.String()})
+		hardFailWorkflow(runw, fmt.Errorf("no retries flag was set"))
+		release(w.Id, m.ID)
+		return true
+	}
+	m.writeCache(loaded.Id.String())
+	log.Main.Info("Workflow monitor initiating run of workflow",
+		log.D{"monitor": m.ID, "workflow": loaded.Name, "id": loaded.Id, "status": loaded.Status})
+	go m.runWorkflow(runw)
+	return true
+}
+
 func SubmitWorkflow(wkfl *model.Workflow) error {
 	if e := SaveWorkflow(wkfl); e != nil {
 		return e
@@ -110,35 +167,29 @@ func SubmitWorkflow(wkfl *model.Workflow) error {
 		//CODE IS SO BAD
 		return fmt.Errorf("submitted workflow but its id was nil")
 	}
-	if workflowFinishedChannel != nil {
+	if m := theDefaultMonitor(); m != nil {
 		if wkfl.Status == model.StatusReady {
 			log.Main.Info("Workflow in ready status, submitting for run",
 				log.D{"name": wkfl.Name, "id": wkfl.Id.String()})
-			writeCache(wkfl.Id.String())
-			go runWorkflow(NewRunWorkflow(wkfl))
+			m.launch(wkfl)
 		} else {
 			log.Main.Info("Workflow not in ready status, not running",
-				log.D{
-					"name":   wkfl.Name,
-					"status": wkfl.Status,
-					"id":     wkfl.Id.String()})
+				log.D{"name": wkfl.Name, "status": wkfl.Status, "id": wkfl.Id.String()})
 		}
 	} else {
 		log.Main.Warning("No workflow monitor is running. Workflow has been saved, but will not run until a monitor starts",
-			log.D{
-				"workflow": wkfl.Id,
-				"class":    wkfl.Class})
+			log.D{"workflow": wkfl.Id, "class": wkfl.Class})
 	}
 	return nil
 }
 
-func deleteCache(id string) {
-	cacheLock.Lock()
-	defer cacheLock.Unlock()
-	delete(workingCache, id)
+func (m *Monitor) deleteCache(id string) {
+	m.cacheMu.Lock()
+	defer m.cacheMu.Unlock()
+	delete(m.cache, id)
 }
 
-func doRunTask(
+func (m *Monitor) doRunTask(
 	mode taskMode,
 	task WorkflowTask,
 	workflow Workflow,
@@ -149,7 +200,7 @@ func doRunTask(
 	log.Main.Info("Starting task run by waiting for dependencies",
 		log.D{
 			"mode":     mode,
-			"monitor":  MonitorId,
+			"monitor":  m.ID,
 			"task":     task.Key(),
 			"workflow": workflow.GetId(),
 			"status":   task.GetStatus(),
@@ -169,7 +220,7 @@ func doRunTask(
 	}
 	log.Main.Info("All task dependencies completed, examining task status",
 		log.D{"mode": mode,
-			"monitorId": MonitorId,
+			"monitorId": m.ID,
 			"task":      task.Key(),
 			"workflow":  workflow.GetId(),
 			"status":    task.GetStatus()})
@@ -194,6 +245,11 @@ func doRunTask(
 	//Has the workflow been cancelled/paused/whatever?
 	//reload it so we have the latest status
 	workflow.Reload()
+	if l, ok := workflow.(interface{ Lost() bool }); ok && l.Lost() {
+		//someone else owns this workflow now; touch nothing
+		finalStatus = fmt.Errorf("workflow lease lost")
+		return
+	}
 	if workflow.GetStatus() != model.StatusRunning {
 		log.Main.Info("Workflow is no longer running, not running any further tasks",
 			log.D{
@@ -239,14 +295,14 @@ func doRunTask(
 	if taskIsFinished(task) {
 		log.Main.Info("Task has been run already",
 			log.D{
-				"monitorId": MonitorId,
+				"monitorId": m.ID,
 				"task":      task.Key(),
 				"workflow":  workflow.GetId(),
 				"status":    task.GetStatus()})
 		if taskCanRetry(task) {
 			log.Main.Info("Task in re-runnable status. Will re-run task",
 				log.D{
-					"monitorId": MonitorId,
+					"monitorId": m.ID,
 					"task":      task.Key(),
 					"workflow":  workflow.GetId(),
 					"status":    task.GetStatus()})
@@ -258,7 +314,7 @@ func doRunTask(
 			} else {
 				log.Main.Info("Task's final status was success",
 					log.D{
-						"monitorId": MonitorId,
+						"monitorId": m.ID,
 						"task":      task.Key(),
 						"workflow":  workflow.GetId(),
 						"status":    task.GetStatus()})
@@ -313,7 +369,7 @@ func doRunTask(
 	} else {
 		log.Main.Info("Starting workflow task run/monitor",
 			log.D{
-				"monitorId": MonitorId,
+				"monitorId": m.ID,
 				"mode":      mode,
 				"workflow":  workflow.WorkflowName(),
 				"task":      task.Key(),
@@ -360,7 +416,7 @@ func doRunTask(
 						"task":     task.Key(),
 						"error":    execError.Error()})
 				doSendNotification = false
-				doRunTask(mode, task, workflow, nil, sends, allDone)
+				m.doRunTask(mode, task, workflow, nil, sends, allDone)
 				return
 			}
 			finalStatus = execError
@@ -382,10 +438,10 @@ func doRunTask(
 	}
 }
 
-func hasCache(id string) bool {
-	cacheLock.Lock()
-	defer cacheLock.Unlock()
-	_, has := workingCache[id]
+func (m *Monitor) hasCache(id string) bool {
+	m.cacheMu.Lock()
+	defer m.cacheMu.Unlock()
+	_, has := m.cache[id]
 	return has
 }
 
@@ -412,10 +468,13 @@ func notifyWorkflowComplete(workflow Workflow) {
 	}
 }
 
-func runWorkflow(workflow Workflow) {
+func (m *Monitor) runWorkflow(workflow Workflow) {
 	defer func() {
-		workflowFinishedChannel <- workflow
+		m.finished <- workflow
 	}()
+	if impl, ok := workflow.(*wkflImpl); ok && impl.owner == m.ID {
+		defer m.holdLease(impl)()
+	}
 
 	//start by seeing what state we've arrived in
 	isRetry := false
@@ -542,7 +601,7 @@ func runWorkflow(workflow Workflow) {
 			//'cuz, like, we're retrying here
 			tasks[i].SetStatus(model.StatusReady)
 		}
-		go doRunTask(mode, tasks[i], workflow, waitchans, sendchans, reportBackChan)
+		go m.doRunTask(mode, tasks[i], workflow, waitchans, sendchans, reportBackChan)
 		reportBack[tasks[i].Key()] = reportBackChan
 	}
 
@@ -611,17 +670,17 @@ func runWorkflow(workflow Workflow) {
 	}
 }
 
-func workflowFinishedMonitor() {
+func (m *Monitor) workflowFinishedMonitor() {
 	chirp := time.NewTicker(5 * time.Minute)
 	start := time.Now()
 	for {
 		select {
-		case wf := <-workflowFinishedChannel:
+		case wf := <-m.finished:
 			log.Main.Debug("Received workflow done notification",
 				log.D{"workflow": wf.GetId()})
 
 			notifyWorkflowComplete(wf)
-			deleteCache(wf.GetId())
+			m.deleteCache(wf.GetId())
 		case <-chirp.C:
 			log.Main.Debug("Workflow finish monitor heartbeat",
 				log.D{"uptime": fmt.Sprintf("%.2f", time.Since(start).Seconds())})
@@ -629,11 +688,8 @@ func workflowFinishedMonitor() {
 	}
 }
 
-func writeCache(id string) {
-	cacheLock.Lock()
-	defer cacheLock.Unlock()
-	if workingCache == nil {
-		workingCache = map[string]any{}
-	}
-	workingCache[id] = nil
+func (m *Monitor) writeCache(id string) {
+	m.cacheMu.Lock()
+	defer m.cacheMu.Unlock()
+	m.cache[id] = struct{}{}
 }

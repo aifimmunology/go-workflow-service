@@ -8,7 +8,8 @@ import (
 )
 
 // PatchOf converts a struct into a full-record interlocutor.Patch keyed by
-// JSON field name, skipping the `id` field and fields tagged `json:"-"`.
+// JSON field name, skipping the `id` field, fields tagged `json:"-"` and
+// fields tagged `engine:"internal"` (owned by the engine, e.g. leases).
 // It is how the run engine saves a whole record through Store.Update.
 func PatchOf(v any) interlocutor.Patch {
 	rv := reflect.Indirect(reflect.ValueOf(v))
@@ -26,7 +27,7 @@ func PatchOf(v any) interlocutor.Patch {
 		if name == "" {
 			name = f.Name
 		}
-		if f.Tag.Get("interlocutor") == "id" {
+		if f.Tag.Get("interlocutor") == "id" || f.Tag.Get("engine") == "internal" {
 			continue
 		}
 		p[name] = rv.Field(i).Interface()
