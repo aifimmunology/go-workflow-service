@@ -1,0 +1,114 @@
+class: ${workflowClass}
+name: Dash App Build And Deploy
+noRetries: true
+tags:
+    accountGuid: ${accountGuid}
+    projectGuid: ${projectGuid}
+    traceId: ${traceId}
+    user: ${user}
+tasks:
+    - executor: HTTP
+      key: saveDashApp
+      payload:
+        body:
+            images: ${appImages}
+            otherThing:
+                - 12
+                - ${plzWork}
+            redeploy: ${redeploy}
+            traceId: ${traceId}
+        method: POST
+        url: ${scheme}://${host}/api/visualization/dash
+    - dependsOn:
+        - saveDashApp
+      executor: HTTPPoller
+      key: waitForUploadFiles
+      payload:
+        failure:
+            - $.status == "Failure"
+            - $.status == "Bad Request"
+        method: GET
+        success:
+            - $.status == "Success"
+        url: ${scheme}://${host}/api/visualization/dash/uploadstatus/${traceId}
+    - dependsOn:
+        - waitForUploadFiles
+      executor: HTTP
+      key: buildDashApp
+      payload:
+        body:
+            rebuild: ${rebuild}
+        method: POST
+        url: ${scheme}://${host}/api/build/visualization/dash/${traceId}
+    - dependsOn:
+        - buildDashApp
+      executor: HTTPPoller
+      key: dashAppBuildPoll
+      payload:
+        failure:
+            - $.status == "Failure"
+            - $.status == "Not Found"
+            - $.status == "Bad Request"
+        method: GET
+        success:
+            - $.status == "Success"
+        url: ${scheme}://${host}/api/build/visualization/dash/${traceId}
+    - dependsOn:
+        - waitForUploadFiles
+      executor: HTTP
+      key: copyFuseData
+      payload:
+        body:
+            dataSourceFiles: ${dataSourceFiles}
+            fuseBucket: ${fuseBucket}
+            fusePath: ${fusePath}
+        method: POST
+        url: ${scheme}://${host}/api/deploy/visualization/data/${traceId}
+    - dependsOn:
+        - copyFuseData
+      executor: HTTPPoller
+      key: waitForFuseData
+      payload:
+        expectedRunMinutes: 2
+        failure:
+            - $.serviceStatus == "Failure"
+            - $.serviceStatus == "Not Found"
+            - $.serviceStatus == "Bad Request"
+        method: GET
+        success:
+            - $.serviceStatus == "Success"
+        timeoutMinutes: 10
+        url: ${scheme}://${host}/api/deploy/visualization/data/${traceId}
+    - dependsOn:
+        - dashAppBuildPoll
+        - waitForFuseData
+      executor: HTTP
+      key: deployDashApp
+      payload:
+        body:
+            dataMountPath: ${dataMountPath}
+            fuseBucket: ${fuseBucket}
+            fusePath: ${fusePath}
+            memory: ${memory}
+        method: POST
+        url: ${scheme}://${host}/api/deploy/visualization/dash/${traceId}
+    - dependsOn:
+        - deployDashApp
+      executor: HTTPPoller
+      key: dashAppDeployPoll
+      payload:
+        failure:
+            - $.serviceStatus == "Failure"
+            - $.serviceStatus == "Not Found"
+            - $.serviceStatus == "Deploy Failure"
+        method: GET
+        success:
+            - $.serviceStatus == "Active"
+        url: ${scheme}://${host}/api/deploy/visualization/dash/${traceId}
+    - dependsOn:
+        - dashAppDeployPoll
+      executor: HTTP
+      key: updateDashAppAfterDeploy
+      payload:
+        method: PUT
+        url: ${scheme}://${host}/api/visualization/dash/${traceId}

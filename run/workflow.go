@@ -1,0 +1,376 @@
+package run
+
+import (
+	"encoding/json"
+	"fmt"
+	"time"
+
+	"github.com/aifimmunology/go-workflow-service/internal/conv"
+	"github.com/aifimmunology/go-workflow-service/internal/log"
+	model "github.com/aifimmunology/go-workflow-service/model"
+
+	"github.com/google/uuid"
+)
+
+const (
+	DefaultTaskTimeoutMins = 120
+	workflowToolchain      = "Workflow Engine"
+)
+
+type Logger interface {
+	Logs() ([]string, error)
+}
+
+type Workflow interface {
+	GetId() string
+	WorkflowName() string
+	CreateDate() time.Time
+	WorkflowTasks() ([]WorkflowTask, error)
+	Finished() bool
+	CanRetry() bool
+	GetTags() map[string]string
+	GetTask(string) (WorkflowTask, error)
+	GetStatus() model.Status
+	GetMessage() string
+	GetOutput() model.DataMap
+	SetStatus(model.Status)
+	SetMessage(string)
+	SetOutput(model.DataMap)
+	SetTag(string, string)
+	SetClass(string)
+	AddTask(*model.Task) error
+	RemoveTask(string) error
+	Save()
+	Reload() error
+	ToJSONBytes() ([]byte, error)
+}
+
+// extend the db workflow to implement this interface
+type wkflImpl struct {
+	Wkfl  *model.Workflow `json:"workflow"`
+	Tasks []WorkflowTask  `json:"tasks"`
+	Data  *model.Data     `json:"data"`
+}
+
+func (w *wkflImpl) AddTask(t *model.Task) error {
+	if e := SaveTask(t); e != nil {
+		return e
+	} else {
+		w.Reload()
+		w.Wkfl.TaskIds = append(w.Wkfl.TaskIds, t.Id)
+		w.Save()
+		return nil
+	}
+}
+
+func (w *wkflImpl) CanRetry() bool {
+	return !w.Wkfl.NoRetries
+}
+
+func (w *wkflImpl) CreateDate() time.Time {
+	return w.Wkfl.AuditInfo.Added
+}
+
+func (w *wkflImpl) Finished() bool {
+	return w.GetStatus() == model.StatusSucceeded ||
+		w.GetStatus() == model.StatusHardFailed ||
+		w.GetStatus() == model.StatusCanceled
+}
+
+func (w *wkflImpl) GetId() string {
+	return w.Wkfl.Id.String()
+}
+
+func (w *wkflImpl) GetMessage() string {
+	if len(w.Wkfl.Messages) > 0 {
+		return w.Wkfl.Messages[len(w.Wkfl.Messages)-1].Message
+	}
+	return ""
+}
+
+func (w *wkflImpl) GetOutput() model.DataMap {
+	if w.Data == nil {
+		if w.Wkfl.DataId == uuid.Nil {
+			w.Data = &model.Data{D: model.DataMap{}}
+		} else if d, e := loadData(w.Wkfl.DataId); e != nil {
+			log.Main.Error("Failed to load data for workflow.",
+				log.D{"error": e.Error(), "workflow": w.Wkfl.Id.String()})
+			w.Data = &model.Data{D: model.DataMap{}}
+		} else {
+			w.Data = d
+		}
+	}
+	return w.Data.D
+}
+
+func (w *wkflImpl) GetStatus() model.Status {
+	if w.Wkfl.Status == "" {
+		w.Wkfl.Status = model.StatusReady
+	}
+	return w.Wkfl.Status
+}
+
+func (w *wkflImpl) GetTags() map[string]string {
+	if w.Wkfl.Tags == nil {
+		return map[string]string{}
+	}
+	return w.Wkfl.Tags
+}
+
+func (w *wkflImpl) GetTask(key string) (WorkflowTask, error) {
+	if tasks, e := w.WorkflowTasks(); e != nil {
+		return nil, e
+	} else {
+
+		for _, t := range tasks {
+			if t.Key() == key {
+				return t, nil
+			}
+		}
+	}
+	return nil, fmt.Errorf("task %s not found in workflow %s",
+		key,
+		w.WorkflowName())
+}
+
+func (w *wkflImpl) RemoveTask(key string) error {
+	if w.Wkfl.Id == uuid.Nil {
+		//has not been saved yet, so just use RemoveTask on the workflow model
+		return RemoveWorkflowTask(w.Wkfl, key)
+	} else {
+		w.Reload()
+		if t, e := w.GetTask(key); e != nil {
+			return e
+		} else {
+			newIds := make([]uuid.UUID, len(w.Wkfl.TaskIds)-1)
+			newTasks := make([]WorkflowTask, len(w.Tasks)-1)
+			idx := 0
+			//CODE IS SUPER BAD IF YOU GET THIS ERROR
+			//We found a task with that key name, but its task id wasn't in the list
+			superBadErr := fmt.
+				Errorf("id of task with key %s, %s, was not found in the list of workflow tasks",
+					key,
+					t.GetId())
+
+			for _, tid := range w.Wkfl.TaskIds {
+				if tid.String() == t.GetId() {
+					continue
+				} else if idx >= len(newIds) {
+					return superBadErr
+				} else {
+					newIds[idx] = tid
+					idx += 1
+				}
+			}
+			idx = 0
+			for _, t := range w.Tasks {
+				if t.Key() == key {
+					continue
+				} else if idx >= len(newTasks) {
+					return superBadErr
+				} else {
+					newTasks[idx] = t
+					idx += 1
+				}
+			}
+			w.Wkfl.TaskIds = newIds
+			w.Wkfl.Tasks = nil
+			w.Tasks = newTasks
+			w.Save()
+			return nil
+		}
+	}
+}
+
+// NB: After much hemming and hawing I decided to just log save failures here
+// I could bubble up the error, but given that there is no user involved,
+// All I'd be doing is just logging it in another place
+// I made this decision throughout this implementation of workflows
+func (w *wkflImpl) Save() {
+	if id, e := saveDataInternal(w.Wkfl.DataId, w.Data); e != nil {
+		log.Main.Error("Failed to save workflow data.",
+			log.D{
+				"error":      e.Error(),
+				"workflowId": w.Wkfl.Id.String(),
+				"dataId":     w.Wkfl.DataId.String(),
+			})
+	} else {
+		w.Wkfl.DataId = id
+	}
+	if e := SaveWorkflow(w.Wkfl); e != nil {
+		log.Main.Error("Failed to save workflow.",
+			log.D{"error": e.Error(), "workflow": w.WorkflowName()})
+	}
+}
+
+func (w *wkflImpl) Reload() error {
+	if w.Wkfl.Id == uuid.Nil {
+		return fmt.Errorf("Cannot reload a workflow that has not been saved yet")
+	} else if wkfl, e := loadWorkflow(w.Wkfl.Id); e != nil {
+		return e
+	} else {
+		w.Wkfl = wkfl
+		w.Tasks = nil
+		w.Data = nil
+		return nil
+	}
+}
+
+func (w *wkflImpl) SetClass(newClass string) {
+	log.Main.Info("Setting new class for workflow",
+		log.D{"workflow": w.GetId(), "oldClass": w.Wkfl.Class, "newClass": newClass})
+	w.Reload()
+	w.Wkfl.Class = newClass
+	w.Save()
+}
+
+func (w *wkflImpl) SetMessage(m string) {
+	log.Main.Info("Setting workflow message",
+		log.D{
+			"workflow": w.GetId(),
+			"monitor":  MonitorId,
+			"message":  m,
+			"status":   w.GetStatus()})
+	w.Reload()
+	w.Wkfl.Messages = append(w.Wkfl.Messages,
+		model.WorkflowMessage{
+			Message:   fmt.Sprintf("%s via monitor %s", m, MonitorId),
+			Timestamp: time.Now()})
+	w.Save()
+}
+
+func (w *wkflImpl) SetOutput(d model.DataMap) {
+	if w.Data == nil {
+		//make sure we load or set the current output data before adding new
+		w.GetOutput()
+	}
+	w.Data.Merge(d)
+	w.Save()
+}
+
+func (w *wkflImpl) SetStatus(s model.Status) {
+	w.Reload()
+	w.Wkfl.Status = s
+	w.Save()
+	if s == model.StatusReady {
+		if e := resetWorkflowTasks(w); e != nil {
+			//Log this, but if this fails, many other things will fail
+			log.Main.Error("Unable to reset workflow task statuses",
+				log.D{
+					"workflow": w.GetId(),
+					"error":    e.Error()})
+		}
+	}
+}
+
+func (w *wkflImpl) SetTag(key, val string) {
+	w.Reload()
+	if w.Wkfl.Tags == nil {
+		w.Wkfl.Tags = map[string]string{}
+	}
+	w.Wkfl.Tags[key] = val
+	w.Save()
+}
+
+func (w *wkflImpl) ToJSONBytes() ([]byte, error) {
+	container := map[string]any{}
+	if e := conv.AnyToTarget(w.Wkfl, &container); e != nil {
+		return nil, fmt.Errorf("can't marshal workflow in map. %s", e.Error())
+	}
+	delete(container, "taskIds")
+	container["data"] = w.GetOutput()
+	if tasks, e := w.WorkflowTasks(); e != nil {
+		return nil, e
+	} else {
+		tasksContainer := make([]map[string]any, len(tasks))
+		for i, t := range tasks {
+			tasksContainer[i] = map[string]any{
+				"id":        t.GetId(),
+				"key":       t.Key(),
+				"status":    t.GetStatus(),
+				"dependsOn": t.DependsOn(),
+				"alwaysRun": t.AlwaysRun(),
+				"data":      t.GetOutput(),
+				"tags":      t.GetTags(),
+				"messages":  t.GetMessages()}
+		}
+		container["tasks"] = tasksContainer
+		return json.Marshal(container)
+	}
+}
+
+func (w *wkflImpl) WorkflowName() string {
+	return w.Wkfl.Name
+}
+
+func (w *wkflImpl) WorkflowTasks() ([]WorkflowTask, error) {
+	if w.Tasks == nil {
+		if tasks, e := getTasksForWorkflow(w.Wkfl); e != nil {
+			return nil, e
+		} else if oe := orderTasks(tasks); oe != nil {
+			return nil, oe
+		} else {
+			r := []WorkflowTask{}
+			/*
+				BEWARE THE GOLANG ITERATE BY VALUE. It bit me right here.
+				Old code looked like this:
+
+				for _, task := range tasks {
+				  r = append(r, NewWorkflowTask(&task))
+				}
+
+				But that passed a pointer to the value of task, which changed with iteration
+				So I ended up with a bunch of workflow tasks that all pointed
+				to this last task in the list.
+				This bites me. Every. Single. Time.
+			*/
+			for idx := range tasks {
+				r = append(r, NewWorkflowTask(&tasks[idx]))
+			}
+			w.Tasks = r
+		}
+	}
+	return w.Tasks, nil
+}
+
+func NewRunWorkflow(w *model.Workflow) *wkflImpl {
+	return &wkflImpl{Wkfl: w}
+}
+
+func hardFailWorkflow(wkfl Workflow, e error) {
+	wkfl.SetMessage(e.Error())
+	wkfl.SetStatus(model.StatusHardFailed)
+}
+
+// For when we are retrying workflows.
+// Set all process statuses to Ready
+func resetWorkflowTasks(wkfl Workflow) error {
+	if ts, e := wkfl.WorkflowTasks(); e != nil {
+		return e
+	} else {
+		for _, t := range ts {
+			t.SetStatus(model.StatusReady)
+		}
+		wkfl.Reload()
+	}
+	return nil
+}
+
+func softFailWorkflow(wkfl Workflow, e error) {
+	wkfl.SetMessage(e.Error())
+	wkfl.SetStatus(model.StatusSoftFailed)
+}
+
+func startWorkflow(wkfl Workflow) {
+	wkfl.SetMessage(fmt.Sprintf("Workflow %s is running", wkfl.WorkflowName()))
+	wkfl.SetStatus(model.StatusRunning)
+}
+
+func succeedWorkflow(wkfl Workflow, m ...string) {
+	if len(m) > 0 && m[0] != "" {
+		wkfl.SetMessage(m[0])
+	} else {
+		wkfl.SetMessage("Workflow succeeded. Yay!")
+	}
+	wkfl.SetStatus(model.StatusSucceeded)
+}

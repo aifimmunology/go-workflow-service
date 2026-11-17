@@ -1,0 +1,836 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <title>Workflow Flow Chart</title>
+    <style type="text/css">
+      body {
+        font-family: Roboto, sans-serif;
+        margin: 0;
+        padding: 20px;
+        background-color: #f5f5f5;
+      }
+
+      .container {
+        max-width: 1200px;
+        margin: 0 auto;
+        background: white;
+        border-radius: 8px;
+        box-shadow: 0 2px 4px rgba(0,0,0,0.1);
+        padding: 20px;
+      }
+
+      .workflow-info {
+        background: #f8f9fa;
+        border: 1px solid #dee2e6;
+        border-radius: 6px;
+        padding: 15px;
+        margin-bottom: 20px;
+      }
+
+      /* Workflow status color-coding */
+      .workflow-info.status-succeeded {
+        background-color: #d4edda;
+        border-color: #28a745;
+      }
+
+      .workflow-info.status-failed {
+        background-color: #f8d7da;
+        border-color: #dc3545;
+      }
+
+      .workflow-info.status-failedcanretry {
+        background-color: #fff3cd;
+        border-color: #fd7e14;
+      }
+
+      .workflow-info.status-running {
+        background-color: #d1ecf1;
+        border-color: #17a2b8;
+      }
+
+      .workflow-info.status-ready {
+        background-color: #e2e3e5;
+        border-color: #6c757d;
+      }
+
+      .workflow-info.status-paused {
+        background-color: #e2d9f3;
+        border-color: #6f42c1;
+      }
+
+      .workflow-info.status-canceled {
+        background-color: #d6d8db;
+        border-color: #343a40;
+      }
+
+      .workflow-info.status-skipped {
+        background-color: #f8f9fa;
+        border-color: #6c757d;
+      }
+
+      .workflow-info h2 {
+        margin: 0 0 10px 0;
+        color: #495057;
+      }
+
+      .workflow-info .info-row {
+        margin: 5px 0;
+      }
+
+      .workflow-info .info-label {
+        font-weight: bold;
+        color: #6c757d;
+      }
+
+      .flowchart-container {
+        border: 1px solid #dee2e6;
+        border-radius: 6px;
+        padding: 20px;
+        background: white;
+        min-height: 600px;
+        position: relative;
+        overflow: auto;
+      }
+
+      .task-box {
+        position: absolute;
+        border: 2px solid #333;
+        border-radius: 8px;
+        padding: 10px;
+        background: white;
+        cursor: pointer;
+        min-width: 150px;
+        max-width: 200px;
+        word-wrap: break-word;
+        transition: all 0.3s ease;
+        z-index: 10;
+      }
+
+      .task-box:hover {
+        box-shadow: 0 4px 8px rgba(0,0,0,0.2);
+        transform: translateY(-2px);
+      }
+
+      .task-box.status-succeeded {
+        border-color: #28a745;
+        background-color: #d4edda;
+      }
+
+      .task-box.status-failed {
+        border-color: #dc3545;
+        background-color: #f8d7da;
+      }
+
+      .task-box.status-failedcanretry {
+        border-color: #fd7e14;
+        background-color: #fff3cd;
+      }
+
+      .task-box.status-running {
+        border-color: #17a2b8;
+        background-color: #d1ecf1;
+      }
+
+      .task-box.status-ready {
+        border-color: #6c757d;
+        background-color: #e2e3e5;
+      }
+
+      .task-box.status-paused {
+        border-color: #6f42c1;
+        background-color: #e2d9f3;
+      }
+
+      .task-box.status-canceled {
+        border-color: #343a40;
+        background-color: #d6d8db;
+      }
+
+      .task-box.status-skipped {
+        border-color: #6c757d;
+        background-color: #f8f9fa;
+      }
+
+      .task-box .task-id {
+        font-size: 12px;
+        color: #6c757d;
+        margin-bottom: 5px;
+      }
+
+      .task-box .task-key {
+        font-weight: bold;
+        margin-bottom: 5px;
+      }
+
+      .task-box .task-executor {
+        font-size: 12px;
+        color: #495057;
+        margin-bottom: 5px;
+      }
+
+      .task-box .task-status {
+        font-size: 12px;
+        font-weight: bold;
+        text-transform: uppercase;
+      }
+
+      /* Progress bar styling */
+      .progress-bar-container {
+        width: 100%;
+        height: 8px;
+        background-color: #e9ecef;
+        border-radius: 4px;
+        margin-top: 8px;
+        overflow: hidden;
+      }
+
+      .progress-bar {
+        height: 100%;
+        background-color: #17a2b8;
+        border-radius: 4px;
+        transition: width 0.3s ease;
+      }
+
+      .connection-line {
+        position: absolute;
+        background: #6c757d;
+        z-index: 1;
+      }
+
+      .arrow {
+        position: absolute;
+        width: 0;
+        height: 0;
+        border-left: 5px solid transparent;
+        border-right: 5px solid transparent;
+        border-bottom: 8px solid #6c757d;
+        z-index: 2;
+      }
+
+      .loading {
+        text-align: center;
+        padding: 50px;
+        color: #6c757d;
+      }
+
+      .error {
+        color: #dc3545;
+        text-align: center;
+        padding: 20px;
+        background: #f8d7da;
+        border: 1px solid #f5c6cb;
+        border-radius: 6px;
+        margin: 20px 0;
+      }
+
+      /* Link styling for workflow and task IDs */
+      .id-link {
+        color: #007bff;
+        text-decoration: none;
+        cursor: pointer;
+        border-bottom: 1px dotted #007bff;
+      }
+
+      .id-link:hover {
+        color: #0056b3;
+        text-decoration: underline;
+      }
+
+      /* Cancel button styling */
+      .cancel-button {
+        background-color: #dc3545;
+        color: white;
+        border: none;
+        padding: 8px 16px;
+        border-radius: 4px;
+        cursor: pointer;
+        font-size: 14px;
+        margin-left: 15px;
+        transition: background-color 0.3s ease;
+      }
+
+      .cancel-button:hover {
+        background-color: #c82333;
+      }
+
+      .cancel-button:disabled {
+        background-color: #6c757d;
+        cursor: not-allowed;
+      }
+
+      /* Task ID styling within task boxes */
+      .task-box .task-id.clickable {
+        color: #007bff;
+        cursor: pointer;
+      }
+
+      .task-box .task-id.clickable:hover {
+        color: #0056b3;
+        text-decoration: underline;
+      }
+
+      /* Modal styles */
+      .modal {
+        display: none;
+        position: fixed;
+        z-index: 1000;
+        left: 0;
+        top: 0;
+        width: 100%;
+        height: 100%;
+        background-color: rgba(0,0,0,0.5);
+      }
+
+      .modal-content {
+        background-color: white;
+        margin: 5% auto;
+        padding: 20px;
+        border-radius: 8px;
+        width: 80%;
+        max-width: 800px;
+        max-height: 80%;
+        overflow-y: auto;
+      }
+
+      .modal-header {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        margin-bottom: 20px;
+        border-bottom: 1px solid #dee2e6;
+        padding-bottom: 10px;
+      }
+
+      .modal-header h3 {
+        margin: 0;
+      }
+
+      .close {
+        color: #aaa;
+        font-size: 28px;
+        font-weight: bold;
+        cursor: pointer;
+      }
+
+      .close:hover {
+        color: black;
+      }
+
+      .logs-content {
+        background: #f8f9fa;
+        border: 1px solid #dee2e6;
+        border-radius: 4px;
+        padding: 15px;
+        font-family: monospace;
+        white-space: pre-wrap;
+        max-height: 400px;
+        overflow-y: auto;
+        white-space: pre-line;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="container">
+      <div class="workflow-info" id="workflowInfo">
+        <div class="loading">Loading workflow information...</div>
+      </div>
+
+      <div class="flowchart-container" id="flowchartContainer">
+        <div class="loading">Loading workflow flow chart...</div>
+      </div>
+    </div>
+
+    <!-- Modal for task logs -->
+    <div id="taskModal" class="modal">
+      <div class="modal-content">
+        <div class="modal-header">
+          <h3 id="modalTitle">Task Logs</h3>
+          <span class="close">&times;</span>
+        </div>
+        <div id="modalContent">
+          <div class="loading">Loading logs...</div>
+        </div>
+      </div>
+    </div>
+
+    <script>
+      const workflowId = '{{.WorkflowId}}';
+      let workflow = null;
+      let tasks = {};
+      let refreshInterval = null;
+
+      // Initialize the flow chart
+      async function initFlowChart() {
+        try {
+          // Fetch workflow data
+          const workflowResponse = await fetch(`/workflow/${workflowId}`);
+          if (!workflowResponse.ok) {
+            throw new Error(`Failed to fetch workflow: ${workflowResponse.status} ${workflowResponse.statusText}`);
+          }
+          workflow = await workflowResponse.json();
+          
+          // Display workflow information
+          displayWorkflowInfo(workflow);
+
+          // Fetch all tasks
+          if (workflow.taskIds && workflow.taskIds.length > 0) {
+            await fetchTasks(workflow.taskIds);
+            renderFlowChart();
+          } else {
+            document.getElementById('flowchartContainer').innerHTML = 
+              '<div class="error">No tasks found in this workflow.</div>';
+          }
+
+          // Setup auto-refresh if workflow is not in terminal state
+          setupAutoRefresh(workflow);
+        } catch (error) {
+          console.error('Error initializing flow chart:', error);
+          document.getElementById('flowchartContainer').innerHTML = 
+            `<div class="error">Error loading workflow: ${error.message}</div>`;
+        }
+      }
+
+      // Setup auto-refresh for non-terminal workflows
+      function setupAutoRefresh(workflow) {
+        // Clear any existing interval
+        if (refreshInterval) {
+          clearInterval(refreshInterval);
+          refreshInterval = null;
+        }
+
+        // Check if workflow is in terminal state
+        const terminalStatuses = ['succeeded', 'failed', 'canceled', 'skipped'];
+        const isTerminal = workflow.status && terminalStatuses.includes(workflow.status.toLowerCase());
+
+        if (!isTerminal) {
+          // Refresh every 30 seconds
+          refreshInterval = setInterval(async () => {
+            await initFlowChart();
+          }, 30000);
+        }
+      }
+
+      // Display workflow information
+      function displayWorkflowInfo(workflow) {
+        const infoDiv = document.getElementById('workflowInfo');
+        const tags = workflow.tags || {};
+        const tagsText = '<ul>' + 
+          Object.entries(tags)
+          .map(([key, value]) => `<li>${key}: ${value}</li>`)
+          .join('') + 
+        '</ul>';
+        const messages = workflow.messages || [];
+        const messagesText = messages.length > 0
+          ? `<ul>${messages.map(m => `<li>${m.timestamp}: ${m.message}</li>`).join('')}</ul>`
+          : 'None';
+        
+        // Create clickable workflow ID link
+        const workflowIdElement = `<a href="/workflow/${workflow.id}" target="_blank" class="id-link">${workflow.id || 'N/A'}</a>`;
+        
+        // Determine if cancel button should be enabled (only for non-terminal states)
+        const terminalStatuses = ['succeeded', 'failed', 'canceled', 'skipped'];
+        const canCancel = workflow.status && !terminalStatuses.includes(workflow.status.toLowerCase());
+        
+        // Apply status-based color coding to the workflow info box
+        const statusClass = workflow.status ? `status-${workflow.status.toLowerCase()}` : '';
+        infoDiv.className = `workflow-info ${statusClass}`;
+        
+        infoDiv.innerHTML = `
+          <h2>Workflow: ${workflow.name || 'Unnamed'}
+            <button class="cancel-button" 
+                    ${canCancel ? '' : 'disabled'} 
+                    onclick="cancelWorkflow()"
+                    title="${canCancel ? 'Cancel this workflow' : 'Cannot cancel workflow in current status'}">
+              Cancel
+            </button>
+          </h2>
+          <div class="info-row">
+            <span class="info-label">ID:</span> ${workflowIdElement}
+          </div>
+          <div class="info-row">
+            <span class="info-label">Class:</span> ${workflow.class || 'N/A'}
+          </div>
+          <div class="info-row">
+            <span class="info-label">Status:</span> ${workflow.status || 'N/A'}
+          </div>
+          <div class="info-row">
+            <span class="info-label">Tags:</span> ${tagsText || 'N/A'}
+          </div>
+        `;
+      }
+
+      // Fetch all tasks
+      async function fetchTasks(taskIds) {
+        const fetchPromises = taskIds.map(async (taskId) => {
+          try {
+            const response = await fetch(`/task/${taskId}`);
+            if (response.ok) {
+              const task = await response.json();
+              tasks[taskId] = task;
+            } else {
+              console.warn(`Failed to fetch task ${taskId}: ${response.status}`);
+            }
+          } catch (error) {
+            console.warn(`Error fetching task ${taskId}:`, error);
+          }
+        });
+
+        await Promise.all(fetchPromises);
+      }
+
+      // Render the flow chart
+      function renderFlowChart() {
+        const container = document.getElementById('flowchartContainer');
+        container.innerHTML = '';
+
+        if (Object.keys(tasks).length === 0) {
+          container.innerHTML = '<div class="error">No tasks could be loaded.</div>';
+          return;
+        }
+
+        // Create task boxes
+        const taskPositions = calculateTaskPositions();
+        
+        Object.entries(tasks).forEach(([taskId, task]) => {
+          const position = taskPositions[taskId];
+          if (position) {
+            createTaskBox(task, position.x, position.y);
+          }
+        });
+
+        // Draw connections
+        drawConnections(taskPositions);
+      }
+
+      // Calculate positions for tasks using a simple layout algorithm
+      function calculateTaskPositions() {
+        const positions = {};
+        const taskArray = Object.values(tasks);
+        
+        // Build dependency graph
+        const dependencyGraph = {};
+        const indegree = {};
+        
+        taskArray.forEach(task => {
+          dependencyGraph[task.id] = [];
+          indegree[task.id] = 0;
+        });
+
+        taskArray.forEach(task => {
+          if (task.dependsOn) {
+            task.dependsOn.forEach(depKey => {
+              // Find the task with this key
+              const depTask = taskArray.find(t => t.key === depKey);
+              if (depTask) {
+                dependencyGraph[depTask.id].push(task.id);
+                indegree[task.id]++;
+              }
+            });
+          }
+        });
+
+        // Topological sort to determine levels
+        const levels = [];
+        const queue = [];
+        const taskLevel = {};
+
+        // Find tasks with no dependencies
+        Object.keys(indegree).forEach(taskId => {
+          if (indegree[taskId] === 0) {
+            queue.push(taskId);
+            taskLevel[taskId] = 0;
+          }
+        });
+
+        while (queue.length > 0) {
+          const currentLevel = [];
+          const levelSize = queue.length;
+
+          for (let i = 0; i < levelSize; i++) {
+            const taskId = queue.shift();
+            currentLevel.push(taskId);
+
+            dependencyGraph[taskId].forEach(dependentId => {
+              indegree[dependentId]--;
+              if (indegree[dependentId] === 0) {
+                queue.push(dependentId);
+                taskLevel[dependentId] = levels.length + 1;
+              }
+            });
+          }
+
+          levels.push(currentLevel);
+        }
+
+        // Calculate positions
+        const boxWidth = 180;
+        const boxHeight = 120;
+        const horizontalSpacing = 250;
+        const verticalSpacing = 150;
+
+        levels.forEach((level, levelIndex) => {
+          level.forEach((taskId, taskIndex) => {
+            const x = 50 + taskIndex * horizontalSpacing;
+            const y = 50 + levelIndex * verticalSpacing;
+            positions[taskId] = { x, y };
+          });
+        });
+
+        return positions;
+      }
+
+      // Create a task box element
+      function createTaskBox(task, x, y) {
+        const box = document.createElement('div');
+        box.className = `task-box status-${(task.status || 'unknown').toLowerCase()}`;
+        box.style.left = x + 'px';
+        box.style.top = y + 'px';
+        
+        // Create clickable task ID link
+        const taskIdElement = `<div class="task-id clickable" onclick="openTaskDetail('${task.id}')">${task.id}</div>`;
+        
+        // Calculate progress if task is running
+        let progressBarHtml = '';
+        if (task.status && task.status.toLowerCase() === 'running' && task.startTime && task.expectedRunMinutes) {
+          const startTime = new Date(task.startTime);
+          const now = new Date();
+          const elapsedMinutes = (now - startTime) / (1000 * 60);
+          const progressPercent = Math.min((elapsedMinutes / task.expectedRunMinutes) * 100, 100);
+          
+          progressBarHtml = `
+            <div class="progress-bar-container">
+              <div class="progress-bar" style="width: ${progressPercent.toFixed(1)}%"></div>
+            </div>
+          `;
+        }
+        
+        box.innerHTML = `
+          ${taskIdElement}
+          <div class="task-key">${task.key || 'N/A'}</div>
+          <div class="task-executor">${task.executor || 'N/A'}</div>
+          <div class="task-status">${task.status || 'N/A'}</div>
+          ${progressBarHtml}
+        `;
+
+        // Handle task click behavior based on executor type
+        box.addEventListener('click', (event) => {
+          // Don't trigger if clicking on the task ID link
+          if (event.target.classList.contains('task-id')) {
+            return;
+          }
+          
+          if (task.executor === 'Workflow') {
+            // For workflow tasks, navigate to the flowchart of that workflow
+            handleWorkflowTask(task);
+          } else {
+            // For regular tasks, show logs
+            showTaskLogs(task);
+          }
+        });
+        
+        document.getElementById('flowchartContainer').appendChild(box);
+      }
+
+      // Draw connections between tasks
+      function drawConnections(taskPositions) {
+        Object.values(tasks).forEach(task => {
+          if (task.dependsOn) {
+            task.dependsOn.forEach(depKey => {
+              const depTask = Object.values(tasks).find(t => t.key === depKey);
+              if (depTask && taskPositions[depTask.id] && taskPositions[task.id]) {
+                drawLine(taskPositions[depTask.id], taskPositions[task.id]);
+              }
+            });
+          }
+        });
+      }
+
+      // Draw a line between two positions
+      function drawLine(fromPos, toPos) {
+        const container = document.getElementById('flowchartContainer');
+        
+        // Calculate line position and angle
+        const fromX = fromPos.x + 90; // Center of box
+        const fromY = fromPos.y + 60;
+        const toX = toPos.x + 90;
+        const toY = toPos.y + 60;
+
+        const length = Math.sqrt((toX - fromX) ** 2 + (toY - fromY) ** 2);
+        const angle = Math.atan2(toY - fromY, toX - fromX) * 180 / Math.PI;
+
+        // Create line element
+        const line = document.createElement('div');
+        line.className = 'connection-line';
+        line.style.width = length + 'px';
+        line.style.height = '2px';
+        line.style.left = fromX + 'px';
+        line.style.top = fromY + 'px';
+        line.style.transformOrigin = '0 0';
+        line.style.transform = `rotate(${angle}deg)`;
+
+        container.appendChild(line);
+
+        // Create arrow
+        const arrow = document.createElement('div');
+        arrow.className = 'arrow';
+        arrow.style.left = (toX - 5) + 'px';
+        arrow.style.top = (toY - 8) + 'px';
+        arrow.style.transform = `rotate(${angle + 90}deg)`;
+
+        container.appendChild(arrow);
+      }
+
+      // Show task logs in modal
+      async function showTaskLogs(task) {
+        const modal = document.getElementById('taskModal');
+        const modalTitle = document.getElementById('modalTitle');
+        const modalContent = document.getElementById('modalContent');
+
+        modalTitle.textContent = `Logs for Task: ${task.key}`;
+        modalContent.innerHTML = '<div class="loading">Loading logs...</div>';
+        modal.style.display = 'block';
+
+        try {
+          const response = await fetch(`/task/${task.id}/logs`);
+          if (response.ok) {
+            const logs = await response.json();
+            const logItems = (logs.logs || []).map(log => `<li>${log}</li>`).join('');
+            const logsHtml = logItems
+            ? `<ul class="logs-list">${logItems}</ul>`
+            : '<div class="logs-content">No logs available</div>';
+            modalContent.innerHTML = logsHtml;
+          } else {
+            modalContent.innerHTML = `<div class="error">Failed to load logs: ${response.status} ${response.statusText}</div>`;
+          }
+        } catch (error) {
+          modalContent.innerHTML = `<div class="error">Error loading logs: ${error.message}</div>`;
+        }
+      }
+
+      // Cancel workflow function
+      async function cancelWorkflow() {
+        if (!confirm('Are you sure you want to cancel this workflow? This action cannot be undone.')) {
+          return;
+        }
+        
+        try {
+          const response = await fetch(`/workflow/${workflowId}`, {
+            method: 'PUT',
+            headers: {
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ status: 'Canceled' })
+          });
+          
+          if (response.ok) {
+            alert('Workflow cancellation requested successfully.');
+            // Reload the page to reflect the updated status
+            window.location.reload();
+          } else {
+            const errorData = await response.text();
+            alert(`Failed to cancel workflow: ${response.status} ${response.statusText}\n${errorData}`);
+          }
+        } catch (error) {
+          alert(`Error canceling workflow: ${error.message}`);
+        }
+      }
+
+      // Open task detail in new tab
+      function openTaskDetail(taskId) {
+        window.open(`/task/${taskId}`, '_blank');
+      }
+
+      // Handle workflow task click - show modal with link to sub-workflow
+      async function handleWorkflowTask(task) {
+        const modal = document.getElementById('taskModal');
+        const modalTitle = document.getElementById('modalTitle');
+        const modalContent = document.getElementById('modalContent');
+
+        modalTitle.textContent = `Workflow Task: ${task.key}`;
+        modalContent.innerHTML = '<div class="loading">Loading task details...</div>';
+        modal.style.display = 'block';
+
+        try {
+          // Get the task details to find the workflow ID
+          const response = await fetch(`/task/${task.id}`);
+          if (response.ok) {
+            const taskData = await response.json();
+            
+            // Try to extract workflow ID from task.payload.workflowId as specified
+            let subWorkflowId = null;
+            
+            if (taskData.payload && taskData.payload.workflowId) {
+              subWorkflowId = taskData.payload.workflowId;
+            }
+            
+            if (subWorkflowId) {
+              // Show task details with link to the sub-workflow
+              modalContent.innerHTML = `
+                <div style="margin-bottom: 15px;">
+                  <h4>Task Details</h4>
+                  <p><strong>Task ID:</strong> ${task.id}</p>
+                  <p><strong>Task Key:</strong> ${task.key}</p>
+                  <p><strong>Executor:</strong> ${task.executor}</p>
+                  <p><strong>Status:</strong> ${task.status}</p>
+                  <p><strong>Sub-Workflow ID:</strong> ${subWorkflowId}</p>
+                </div>
+                <div style="padding: 15px; background: #f8f9fa; border-radius: 4px; border-left: 4px solid #007bff;">
+                  <p><strong>This is a workflow task.</strong></p>
+                  <p>Click the link below to open the child workflow in a new tab:</p>
+                  <p><a href="/ui/flow/${subWorkflowId}" target="_blank" class="id-link" style="font-weight: bold;">Open Sub-Workflow: ${subWorkflowId}</a></p>
+                </div>
+              `;
+            } else {
+              // If we can't find the workflow ID, show task details and explain
+              modalContent.innerHTML = `
+                <div style="margin-bottom: 15px;">
+                  <h4>Task Details</h4>
+                  <p><strong>Task ID:</strong> ${task.id}</p>
+                  <p><strong>Task Key:</strong> ${task.key}</p>
+                  <p><strong>Executor:</strong> ${task.executor}</p>
+                  <p><strong>Status:</strong> ${task.status}</p>
+                </div>
+                <div style="padding: 15px; background: #fff3cd; border-radius: 4px; border-left: 4px solid #fd7e14;">
+                  <p><strong>Workflow Task</strong></p>
+                  <p>This is a workflow task, but the sub-workflow ID could not be found in task.payload.workflowId.</p>
+                  <p>Available payload: ${JSON.stringify(taskData.payload || {}, null, 2)}</p>
+                </div>
+              `;
+            }
+          } else {
+            modalContent.innerHTML = `<div class="error">Failed to load task details: ${response.status} ${response.statusText}</div>`;
+          }
+        } catch (error) {
+          console.error('Error handling workflow task:', error);
+          modalContent.innerHTML = `<div class="error">Error loading task details: ${error.message}</div>`;
+        }
+      }
+
+      // Modal functionality
+      document.addEventListener('DOMContentLoaded', function() {
+        const modal = document.getElementById('taskModal');
+        const closeBtn = document.querySelector('.close');
+
+        closeBtn.addEventListener('click', function() {
+          modal.style.display = 'none';
+        });
+
+        window.addEventListener('click', function(event) {
+          if (event.target === modal) {
+            modal.style.display = 'none';
+          }
+        });
+
+        // Cleanup refresh interval when page unloads
+        window.addEventListener('beforeunload', function() {
+          if (refreshInterval) {
+            clearInterval(refreshInterval);
+          }
+        });
+
+        // Initialize the flow chart
+        initFlowChart();
+      });
+    </script>
+  </body>
+</html>

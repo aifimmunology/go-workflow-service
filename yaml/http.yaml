@@ -1,0 +1,19 @@
+---
+name: "HTTP Example Workflow"
+class: "demo"
+status: "Paused"
+tags:
+  example: "http"
+tasks:
+  - key: "ping"
+    executor: "HTTP"
+    payload:
+      method: "POST"
+      url: "https://example.com/hooks/${hook_name}"
+      body:
+        text: "hello from go-workflow-service"
+      headers:
+        Authorization: "Bearer $WORKFLOW_SECRET_EXAMPLE_TOKEN"
+    timeout: 5
+    alwaysRun: true
+    canFail: false

@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <title>SSE Client</title>
+    <style type="text/css">
+      body {	
+	    font-family: Roboto, sans-serif;
+	    margin: 0;
+	    padding: 0;
+	    }
+      
+     .container {
+       text-align: center;
+       padding: 20px;
+     }
+
+     
+      
+     #output {
+       margin-top: 20px;
+       border: 1px solid #ccc;
+       padding: 10px;
+       text-align: left;
+       white-space: pre-wrap; /* Preserve whitespace and line breaks */
+       font-family: monospace; /* Use a monospace font for consistent spacing */
+     }
+    </style>
+  </head>
+  <body>
+    <div class="container">
+      <input type="text" id="workflowId" placeholder="Enter Workflow ID">
+      <button id="connectButton">Connect</button>
+      <div id="output"></div>
+    </div>
+    <script>
+     const workflowIdInput = document.getElementById('workflowId');
+     const connectButton = document.getElementById('connectButton');
+     const outputDiv = document.getElementById('output');
+
+     connectButton.addEventListener('click', () => {
+	 const workflowId = workflowIdInput.value;
+	 const eventSource = new EventSource(`/workflow/${workflowId}/events`);
+
+	 eventSource.onmessage = (event) => {
+	     if (!event) {
+		 eventSource.close()
+		 return
+	     }
+	     const data = JSON.parse(event.data); // Parse JSON payload
+	     const formattedData = JSON.stringify(data, null, 2); // Format JSON with indentation
+	     const timestamp = new Date().toLocaleTimeString();
+	     const content = `** ${timestamp} **\n${formattedData}`;
+	     outputDiv.textContent = content; // Replace entire div content
+	 };
+
+	 eventSource.onerror = (error) => {
+	     if (eventSource.readyState === EventSource.CLOSED) {
+		 const doneDiv = document.createElement('div');
+		 doneDiv.textContent = 'Done';
+		 outputDiv.appendChild(doneDiv);
+		 eventSource.close(); // Close the connection to stop listening
+	     } else {
+		 console.log(error)
+		 const errorDiv = document.createElement('div');
+		 errorDiv.textContent = `Error: ${eventSource.readyState}`;
+		 outputDiv.appendChild(errorDiv);
+		 eventSource.close(); // Close the connection to stop listening
+	     }
+	 };
+     });
+    </script>
+  </body>
+</html>

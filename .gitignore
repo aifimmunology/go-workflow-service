@@ -1,0 +1,29 @@
+# Binaries for programs and plugins
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Test binary, built with `go test -c`
+*.test
+
+# Output of the go coverage tool, specifically when used with LiteIDE
+*.out
+
+# freaking binary freaking freak
+go-workflow-service
+
+# Dependency directories (remove the comment below to include it)
+# vendor/
+//emacs cruft
+*~
+\#*
+.\#*
+
+# Whatever this is
+.DS_Store
+# SQLite databases
+*.db
+*.db-wal
+*.db-shm

@@ -1,0 +1,45 @@
+name: "Complex Data Manipulation Workflow"
+class: "data-manipulation"
+status: Paused
+tags:
+  project: advanced
+  owner: example-owner
+data:
+  base_value: ${base_val}
+  user_info: ${user}
+tasks:
+  - key: init
+    executor: HTTP
+    payload:
+      value: ${base_val}
+      user: ${user}
+    timeout: 30
+    tags:
+      step: initialize
+    alwaysRun: true
+    canFail: false
+
+  - key: compute
+    executor: HTTP
+    dependsOn: ["init"]
+    payload:
+      computed: ${workflow.data.base_value}
+      userName: ${tasks.init.payload.user.name}
+    timeout: 60
+    tags:
+      step: compute
+    alwaysRun: false
+    canFail: false
+
+  - key: finalize
+    executor: HTTP
+    dependsOn: ["compute"]
+    payload:
+      summary: "Final value is: ${tasks.compute.tags.final_summary}"
+      details: ${tasks.compute.payload.computed}
+      user: ${tasks.compute.payload.userName}
+    timeout: 30
+    tags:
+      step: finalize
+    alwaysRun: false
+    canFail: true

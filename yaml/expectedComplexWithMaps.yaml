@@ -1,0 +1,120 @@
+class: demo test
+name: Dash App Build And Deploy
+noRetries: true
+tags:
+    accountGuid: b7b733db-cba2-4f28-b663-557d58d9092a
+    projectGuid: 2002a767-2573-4b35-a1b4-886aefc26c69
+    traceId: 259c1586-bbc7-441b-aaa2-5ad6b3bc6cb0
+    user: user@example.com
+tasks:
+    - executor: HTTP
+      key: saveDashApp
+      payload:
+        body:
+            images:
+                - a
+                - b
+            otherThing:
+                - 12
+                - and: 25
+                  stuff: things
+            redeploy: "false"
+            traceId: 259c1586-bbc7-441b-aaa2-5ad6b3bc6cb0
+        method: POST
+        url: https://example.com/api/visualization/dash
+    - dependsOn:
+        - saveDashApp
+      executor: HTTPPoller
+      key: waitForUploadFiles
+      payload:
+        failure:
+            - $.status == "Failure"
+            - $.status == "Bad Request"
+        method: GET
+        success:
+            - $.status == "Success"
+        url: https://example.com/api/visualization/dash/uploadstatus/259c1586-bbc7-441b-aaa2-5ad6b3bc6cb0
+    - dependsOn:
+        - waitForUploadFiles
+      executor: HTTP
+      key: buildDashApp
+      payload:
+        body:
+            rebuild: "true"
+        method: POST
+        url: https://example.com/api/build/visualization/dash/259c1586-bbc7-441b-aaa2-5ad6b3bc6cb0
+    - dependsOn:
+        - buildDashApp
+      executor: HTTPPoller
+      key: dashAppBuildPoll
+      payload:
+        failure:
+            - $.status == "Failure"
+            - $.status == "Not Found"
+            - $.status == "Bad Request"
+        method: GET
+        success:
+            - $.status == "Success"
+        url: https://example.com/api/build/visualization/dash/259c1586-bbc7-441b-aaa2-5ad6b3bc6cb0
+    - dependsOn:
+        - waitForUploadFiles
+      executor: HTTP
+      key: copyFuseData
+      payload:
+        body:
+            dataSourceFiles:
+                - c
+                - d
+                - e
+            fuseBucket: a bucket
+            fusePath: a path
+        method: POST
+        url: https://example.com/api/deploy/visualization/data/259c1586-bbc7-441b-aaa2-5ad6b3bc6cb0
+    - dependsOn:
+        - copyFuseData
+      executor: HTTPPoller
+      key: waitForFuseData
+      payload:
+        expectedRunMinutes: 2
+        failure:
+            - $.serviceStatus == "Failure"
+            - $.serviceStatus == "Not Found"
+            - $.serviceStatus == "Bad Request"
+        method: GET
+        success:
+            - $.serviceStatus == "Success"
+        timeoutMinutes: 10
+        url: https://example.com/api/deploy/visualization/data/259c1586-bbc7-441b-aaa2-5ad6b3bc6cb0
+    - dependsOn:
+        - dashAppBuildPoll
+        - waitForFuseData
+      executor: HTTP
+      key: deployDashApp
+      payload:
+        body:
+            dataMountPath: /input
+            fuseBucket: a bucket
+            fusePath: a path
+            memory: 10g
+        method: POST
+        url: https://example.com/api/deploy/visualization/dash/259c1586-bbc7-441b-aaa2-5ad6b3bc6cb0
+    - dependsOn:
+        - deployDashApp
+      executor: HTTPPoller
+      key: dashAppDeployPoll
+      payload:
+        failure:
+            - $.serviceStatus == "Failure"
+            - $.serviceStatus == "Not Found"
+            - $.serviceStatus == "Deploy Failure"
+        method: GET
+        success:
+            - $.serviceStatus == "Active"
+        url: https://example.com/api/deploy/visualization/dash/259c1586-bbc7-441b-aaa2-5ad6b3bc6cb0
+    - dependsOn:
+        - dashAppDeployPoll
+      executor: HTTP
+      key: updateDashAppAfterDeploy
+      payload:
+        method: PUT
+        url: https://example.com/api/visualization/dash/259c1586-bbc7-441b-aaa2-5ad6b3bc6cb0
