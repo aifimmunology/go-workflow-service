@@ -73,3 +73,46 @@ func TestWorkflowRunsEndToEnd(t *testing.T) {
 		t.Errorf("logs: %d %s", w.Code, w.Body)
 	}
 }
+
+// A workflow created over REST must start promptly even when the monitor has
+// been idle (its poll delay backs off to minutes), not at the next poll.
+func TestRESTCreateWakesIdleMonitor(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{}`))
+	}))
+	defer upstream.Close()
+	t.Setenv("WORKFLOW_HTTP_ALLOWED_HOSTS", "127.0.0.1")
+
+	s, err := store.OpenSQLite(t.TempDir() + "/wake.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	run.Init(s)
+	go run.MonitorWorkflows("wake")
+	h := api.NewRouter(s)
+	time.Sleep(300 * time.Millisecond) // let the monitor finish its first (empty) pass and go to sleep
+
+	body := `{"name":"wake","class":"wake","tasks":[{"key":"call","executor":"HTTP","timeoutMinutes":1,"payload":{"url":"` + upstream.URL + `"}}]}`
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("POST", "/workflow", strings.NewReader(body)))
+	var created map[string]any
+	json.Unmarshal(w.Body.Bytes(), &created)
+	id, _ := created["id"].(string)
+	if id == "" {
+		t.Fatalf("create failed: %d %s", w.Code, w.Body.String())
+	}
+
+	var status string
+	for i := 0; i < 50 && status != "Succeeded"; i++ { // 5 s, well under the idle backoff
+		time.Sleep(100 * time.Millisecond)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("GET", "/workflow/"+id, nil))
+		var got map[string]any
+		json.Unmarshal(w.Body.Bytes(), &got)
+		status, _ = got["status"].(string)
+	}
+	if status != "Succeeded" {
+		t.Fatalf("workflow still %q after 5s; the monitor was not woken", status)
+	}
+}

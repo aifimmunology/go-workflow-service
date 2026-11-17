@@ -30,6 +30,7 @@ type Monitor struct {
 	cache    map[string]struct{}
 	cacheMu  sync.Mutex
 	finished chan Workflow
+	wake     chan struct{} // nudges the poll loop to look now
 }
 
 // NewMonitor creates a monitor; call Run to start it.
@@ -41,6 +42,24 @@ func NewMonitor(class string) *Monitor {
 		Heartbeat: LeaseHeartbeat,
 		cache:     map[string]struct{}{},
 		finished:  make(chan Workflow),
+		wake:      make(chan struct{}, 1),
+	}
+}
+
+// Wake makes the monitor look for runnable workflows now and resets its idle
+// backoff, instead of waiting out the current poll delay. It never blocks.
+func (m *Monitor) Wake() {
+	select {
+	case m.wake <- struct{}{}:
+	default: // a wake-up is already pending
+	}
+}
+
+// WakeMonitors wakes the default monitor, if this process runs one. Call it
+// after creating or changing a workflow so it is picked up promptly.
+func WakeMonitors() {
+	if m := theDefaultMonitor(); m != nil {
+		m.Wake()
 	}
 }
 
@@ -123,7 +142,11 @@ func (m *Monitor) Run() {
 				}
 			}
 		}
-		time.Sleep(backoff)
+		select {
+		case <-time.After(backoff):
+		case <-m.wake:
+			backoff = pollInterval
+		}
 	}
 }
 

@@ -22,6 +22,7 @@ func (s workflowStore) Create(ctx context.Context, w *model.Workflow) (*model.Wo
 	if err := run.CreateWorkflow(w); err != nil {
 		return nil, err
 	}
+	run.WakeMonitors() // don't wait out the monitor's idle backoff
 	return s.Store.Get(ctx, w.Id)
 }
 
@@ -29,7 +30,11 @@ func (s workflowStore) Update(ctx context.Context, id any, p interlocutor.Patch,
 	if err := inlineOnCreate(p, "tasks", "data"); err != nil {
 		return nil, err
 	}
-	return s.Store.Update(ctx, id, p, cond)
+	w, err := s.Store.Update(ctx, id, p, cond)
+	if err == nil {
+		run.WakeMonitors() // e.g. a status set back to a runnable one
+	}
+	return w, err
 }
 
 type taskStore struct {

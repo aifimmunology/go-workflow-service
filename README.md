@@ -70,6 +70,65 @@ deleted again and the request fails with the reason. `POST /task` does the
 same for a task's `data`. Inline `tasks` and `data` are accepted on create
 only, and are never echoed back; use the task and data endpoints afterwards.
 
+## Argo Workflows (optional)
+
+`contrib/argo` runs a task as an [Argo Workflows](https://argo-workflows.readthedocs.io/)
+workflow on the cluster the service runs in. Build it from `contrib/argo/cmd/go-workflow-service-argo`.
+
+It is **off unless `WORKFLOW_ARGO_ENABLED=true`**: anyone who can create a task can start
+workflows with the service's cluster credentials, so enable it only behind real authn/authz.
+
+A task can only launch a **WorkflowTemplate that already exists in the cluster**; it cannot
+send a manifest, a namespace or a service account.
+
+```yaml
+- key: align
+  executor: Argo
+  payload:
+    templateName: align-reads      # metadata.name of the WorkflowTemplate
+    parameters: {sample: s1}       # becomes the workflow's arguments
+```
+
+Install the template yourself, once, with `kubectl` (or your usual cluster deployment):
+
+```yaml
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate           # not "Workflow"
+metadata:
+  name: align-reads              # the task's templateName; fixed, no generateName
+spec:
+  entrypoint: main               # must name a template below
+  arguments:
+    parameters:
+    - name: sample
+      value: default
+  templates:
+  - name: main
+    container:
+      image: busybox
+      command: [echo]
+      args: ["aligning {{workflow.parameters.sample}}"]
+```
+
+```
+kubectl -n <namespace> apply -f align-reads.yaml
+kubectl -n <namespace> get workflowtemplates
+```
+
+The template must be in the namespace the service uses. Use spaces, not tabs, in YAML.
+To write templates (steps, DAGs, artifacts, retries, resources) see Argo's docs on
+[WorkflowTemplates](https://argo-workflows.readthedocs.io/en/latest/workflow-templates/).
+
+| Variable | Meaning |
+|---|---|
+| `WORKFLOW_ARGO_ENABLED` | must be `true`, or Argo tasks are rejected |
+| `WORKFLOW_ARGO_NAMESPACE` | namespace for workflows; default: the service pod's namespace, else `default` |
+| `WORKFLOW_ARGO_SERVICE_ACCOUNT` | service account the workflows run as; default: the namespace's default |
+| `WORKFLOW_DEBUG=true` | keep Argo workflows after the task ends, for `kubectl get workflow -o yaml` |
+
+If a task fails with `template reference X.Y not found`, template `X` exists but has no
+template named `Y`: check `spec.entrypoint` against `spec.templates[*].name`.
+
 ## Running more than one monitor
 
 Any number of service instances (or monitors in one process) can share a
