@@ -4,6 +4,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -56,6 +59,24 @@ type wkflImpl struct {
 	mon   *Monitor    // the monitor running this workflow, if any
 	owner string      // set when we hold the workflow's lease: writes are fenced on it
 	lost  atomic.Bool // set when we discover we no longer hold the lease
+
+	// Every task of a workflow runs in its own goroutine and they all share
+	// this object, so all access to Wkfl, Tasks and Data goes through mu.
+	// Exported methods lock; the *Locked helpers assume the lock is held.
+	// Lock order: a workflow's mu is taken before any of its tasks' mu.
+	mu sync.Mutex
+}
+
+// MarshalJSON snapshots the workflow under its lock.
+func (w *wkflImpl) MarshalJSON() ([]byte, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	type plain struct {
+		Wkfl  *model.Workflow `json:"workflow"`
+		Tasks []WorkflowTask  `json:"tasks"`
+		Data  *model.Data     `json:"data"`
+	}
+	return json.Marshal(plain{w.Wkfl, w.Tasks, w.Data})
 }
 
 func (w *wkflImpl) monitor() *Monitor { return w.mon }
@@ -73,33 +94,41 @@ func (w *wkflImpl) monitorID() string {
 func (w *wkflImpl) AddTask(t *model.Task) error {
 	if e := SaveTask(t); e != nil {
 		return e
-	} else {
-		w.Reload()
-		w.Wkfl.TaskIds = append(w.Wkfl.TaskIds, t.Id)
-		w.Save()
-		return nil
 	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.reloadLocked()
+	w.Wkfl.TaskIds = append(w.Wkfl.TaskIds, t.Id)
+	w.saveLocked()
+	return nil
 }
 
 func (w *wkflImpl) CanRetry() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	return !w.Wkfl.NoRetries
 }
 
 func (w *wkflImpl) CreateDate() time.Time {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	return w.Wkfl.AuditInfo.Added
 }
 
 func (w *wkflImpl) Finished() bool {
-	return w.GetStatus() == model.StatusSucceeded ||
-		w.GetStatus() == model.StatusHardFailed ||
-		w.GetStatus() == model.StatusCanceled
+	s := w.GetStatus()
+	return s == model.StatusSucceeded || s == model.StatusHardFailed || s == model.StatusCanceled
 }
 
 func (w *wkflImpl) GetId() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	return w.Wkfl.Id.String()
 }
 
 func (w *wkflImpl) GetMessage() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	if len(w.Wkfl.Messages) > 0 {
 		return w.Wkfl.Messages[len(w.Wkfl.Messages)-1].Message
 	}
@@ -107,6 +136,13 @@ func (w *wkflImpl) GetMessage() string {
 }
 
 func (w *wkflImpl) GetOutput() model.DataMap {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return maps.Clone(w.outputLocked())
+}
+
+// outputLocked loads the output data if needed and returns the live map.
+func (w *wkflImpl) outputLocked() model.DataMap {
 	if w.Data == nil {
 		if w.Wkfl.DataId == uuid.Nil {
 			w.Data = &model.Data{D: model.DataMap{}}
@@ -118,10 +154,19 @@ func (w *wkflImpl) GetOutput() model.DataMap {
 			w.Data = d
 		}
 	}
+	if w.Data.D == nil {
+		w.Data.D = model.DataMap{}
+	}
 	return w.Data.D
 }
 
 func (w *wkflImpl) GetStatus() model.Status {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.statusLocked()
+}
+
+func (w *wkflImpl) statusLocked() model.Status {
 	if w.Wkfl.Status == "" {
 		w.Wkfl.Status = model.StatusReady
 	}
@@ -129,75 +174,75 @@ func (w *wkflImpl) GetStatus() model.Status {
 }
 
 func (w *wkflImpl) GetTags() map[string]string {
-	if w.Wkfl.Tags == nil {
-		return map[string]string{}
-	}
-	return w.Wkfl.Tags
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return maps.Clone(w.Wkfl.Tags)
 }
 
 func (w *wkflImpl) GetTask(key string) (WorkflowTask, error) {
-	if tasks, e := w.WorkflowTasks(); e != nil {
+	tasks, e := w.WorkflowTasks()
+	if e != nil {
 		return nil, e
-	} else {
-
-		for _, t := range tasks {
-			if t.Key() == key {
-				return t, nil
-			}
+	}
+	for _, t := range tasks {
+		if t.Key() == key {
+			return t, nil
 		}
 	}
-	return nil, fmt.Errorf("task %s not found in workflow %s",
-		key,
-		w.WorkflowName())
+	return nil, fmt.Errorf("task %s not found in workflow %s", key, w.WorkflowName())
 }
 
 func (w *wkflImpl) RemoveTask(key string) error {
+	w.mu.Lock()
 	if w.Wkfl.Id == uuid.Nil {
+		defer w.mu.Unlock()
 		//has not been saved yet, so just use RemoveTask on the workflow model
 		return RemoveWorkflowTask(w.Wkfl, key)
-	} else {
-		w.Reload()
-		if t, e := w.GetTask(key); e != nil {
-			return e
-		} else {
-			newIds := make([]uuid.UUID, len(w.Wkfl.TaskIds)-1)
-			newTasks := make([]WorkflowTask, len(w.Tasks)-1)
-			idx := 0
-			//CODE IS SUPER BAD IF YOU GET THIS ERROR
-			//We found a task with that key name, but its task id wasn't in the list
-			superBadErr := fmt.
-				Errorf("id of task with key %s, %s, was not found in the list of workflow tasks",
-					key,
-					t.GetId())
+	}
+	w.reloadLocked()
+	w.mu.Unlock()
+	t, e := w.GetTask(key)
+	if e != nil {
+		return e
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	newIds := make([]uuid.UUID, len(w.Wkfl.TaskIds)-1)
+	newTasks := make([]WorkflowTask, len(w.Tasks)-1)
+	idx := 0
+	//CODE IS SUPER BAD IF YOU GET THIS ERROR
+	//We found a task with that key name, but its task id wasn't in the list
+	superBadErr := fmt.
+		Errorf("id of task with key %s, %s, was not found in the list of workflow tasks",
+			key,
+			t.GetId())
 
-			for _, tid := range w.Wkfl.TaskIds {
-				if tid.String() == t.GetId() {
-					continue
-				} else if idx >= len(newIds) {
-					return superBadErr
-				} else {
-					newIds[idx] = tid
-					idx += 1
-				}
-			}
-			idx = 0
-			for _, t := range w.Tasks {
-				if t.Key() == key {
-					continue
-				} else if idx >= len(newTasks) {
-					return superBadErr
-				} else {
-					newTasks[idx] = t
-					idx += 1
-				}
-			}
-			w.Wkfl.TaskIds = newIds
-			w.Wkfl.Tasks = nil
-			w.Tasks = newTasks
-			w.Save()
-			return nil
+	for _, tid := range w.Wkfl.TaskIds {
+		if tid.String() == t.GetId() {
+			continue
+		} else if idx >= len(newIds) {
+			return superBadErr
+		} else {
+			newIds[idx] = tid
+			idx += 1
 		}
 	}
+	idx = 0
+	for _, t := range w.Tasks {
+		if t.Key() == key {
+			continue
+		} else if idx >= len(newTasks) {
+			return superBadErr
+		} else {
+			newTasks[idx] = t
+			idx += 1
+		}
+	}
+	w.Wkfl.TaskIds = newIds
+	w.Wkfl.Tasks = nil
+	w.Tasks = newTasks
+	w.saveLocked()
+	return nil
 }
 
 // NB: After much hemming and hawing I decided to just log save failures here
@@ -205,6 +250,12 @@ func (w *wkflImpl) RemoveTask(key string) error {
 // All I'd be doing is just logging it in another place
 // I made this decision throughout this implementation of workflows
 func (w *wkflImpl) Save() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.saveLocked()
+}
+
+func (w *wkflImpl) saveLocked() {
 	if id, e := saveDataInternal(w.Wkfl.DataId, w.Data); e != nil {
 		log.Main.Error("Failed to save workflow data.",
 			log.D{
@@ -220,60 +271,74 @@ func (w *wkflImpl) Save() {
 			w.lost.Store(true)
 		}
 		log.Main.Error("Failed to save workflow.",
-			log.D{"error": e.Error(), "workflow": w.WorkflowName()})
+			log.D{"error": e.Error(), "workflow": w.Wkfl.Name})
 	}
 }
 
 func (w *wkflImpl) Reload() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.reloadLocked()
+}
+
+func (w *wkflImpl) reloadLocked() error {
 	if w.Wkfl.Id == uuid.Nil {
 		return fmt.Errorf("Cannot reload a workflow that has not been saved yet")
-	} else if wkfl, e := loadWorkflow(w.Wkfl.Id); e != nil {
-		return e
-	} else {
-		w.Wkfl = wkfl
-		w.Tasks = nil
-		w.Data = nil
-		return nil
 	}
+	wkfl, e := loadWorkflow(w.Wkfl.Id)
+	if e != nil {
+		return e
+	}
+	w.Wkfl = wkfl
+	w.Tasks = nil
+	w.Data = nil
+	return nil
 }
 
 func (w *wkflImpl) SetClass(newClass string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	log.Main.Info("Setting new class for workflow",
-		log.D{"workflow": w.GetId(), "oldClass": w.Wkfl.Class, "newClass": newClass})
-	w.Reload()
+		log.D{"workflow": w.Wkfl.Id.String(), "oldClass": w.Wkfl.Class, "newClass": newClass})
+	w.reloadLocked()
 	w.Wkfl.Class = newClass
-	w.Save()
+	w.saveLocked()
 }
 
 func (w *wkflImpl) SetMessage(m string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	log.Main.Info("Setting workflow message",
 		log.D{
-			"workflow": w.GetId(),
+			"workflow": w.Wkfl.Id.String(),
 			"monitor":  w.monitorID(),
 			"message":  m,
-			"status":   w.GetStatus()})
-	w.Reload()
+			"status":   w.statusLocked()})
+	w.reloadLocked()
 	w.Wkfl.Messages = append(w.Wkfl.Messages,
 		model.WorkflowMessage{
 			Message:   fmt.Sprintf("%s via monitor %s", m, w.monitorID()),
 			Timestamp: time.Now()})
-	w.Save()
+	w.saveLocked()
 }
 
 func (w *wkflImpl) SetOutput(d model.DataMap) {
-	if w.Data == nil {
-		//make sure we load or set the current output data before adding new
-		w.GetOutput()
-	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	//make sure we load or set the current output data before adding new
+	w.outputLocked()
 	w.Data.Merge(d)
-	w.Save()
+	w.saveLocked()
 }
 
 func (w *wkflImpl) SetStatus(s model.Status) {
-	w.Reload()
+	w.mu.Lock()
+	w.reloadLocked()
 	w.Wkfl.Status = s
-	w.Save()
+	w.saveLocked()
+	w.mu.Unlock()
 	if s == model.StatusReady {
+		// (takes the lock itself, so only after we have let go of it)
 		if e := resetWorkflowTasks(w); e != nil {
 			//Log this, but if this fails, many other things will fail
 			log.Main.Error("Unable to reset workflow task statuses",
@@ -285,77 +350,86 @@ func (w *wkflImpl) SetStatus(s model.Status) {
 }
 
 func (w *wkflImpl) SetTag(key, val string) {
-	w.Reload()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.reloadLocked()
 	if w.Wkfl.Tags == nil {
 		w.Wkfl.Tags = map[string]string{}
 	}
 	w.Wkfl.Tags[key] = val
-	w.Save()
+	w.saveLocked()
 }
 
 func (w *wkflImpl) ToJSONBytes() ([]byte, error) {
 	container := map[string]any{}
-	if e := conv.AnyToTarget(w.Wkfl, &container); e != nil {
+	w.mu.Lock()
+	e := conv.AnyToTarget(w.Wkfl, &container)
+	w.mu.Unlock()
+	if e != nil {
 		return nil, fmt.Errorf("can't marshal workflow in map. %s", e.Error())
 	}
 	delete(container, "taskIds")
 	delete(container, "claimedBy")
 	delete(container, "leaseUntil")
 	container["data"] = w.GetOutput()
-	if tasks, e := w.WorkflowTasks(); e != nil {
+	tasks, e := w.WorkflowTasks()
+	if e != nil {
 		return nil, e
-	} else {
-		tasksContainer := make([]map[string]any, len(tasks))
-		for i, t := range tasks {
-			tasksContainer[i] = map[string]any{
-				"id":        t.GetId(),
-				"key":       t.Key(),
-				"status":    t.GetStatus(),
-				"dependsOn": t.DependsOn(),
-				"alwaysRun": t.AlwaysRun(),
-				"data":      t.GetOutput(),
-				"tags":      t.GetTags(),
-				"messages":  t.GetMessages()}
-		}
-		container["tasks"] = tasksContainer
-		return json.Marshal(container)
 	}
+	tasksContainer := make([]map[string]any, len(tasks))
+	for i, t := range tasks {
+		tasksContainer[i] = map[string]any{
+			"id":        t.GetId(),
+			"key":       t.Key(),
+			"status":    t.GetStatus(),
+			"dependsOn": t.DependsOn(),
+			"alwaysRun": t.AlwaysRun(),
+			"data":      t.GetOutput(),
+			"tags":      t.GetTags(),
+			"messages":  t.GetMessages()}
+	}
+	container["tasks"] = tasksContainer
+	return json.Marshal(container)
 }
 
 func (w *wkflImpl) WorkflowName() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	return w.Wkfl.Name
 }
 
 func (w *wkflImpl) WorkflowTasks() ([]WorkflowTask, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	if w.Tasks == nil {
-		if tasks, e := getTasksForWorkflow(w.Wkfl); e != nil {
+		tasks, e := getTasksForWorkflow(w.Wkfl)
+		if e != nil {
 			return nil, e
 		} else if oe := orderTasks(tasks); oe != nil {
 			return nil, oe
-		} else {
-			r := []WorkflowTask{}
-			/*
-				BEWARE THE GOLANG ITERATE BY VALUE. It bit me right here.
-				Old code looked like this:
-
-				for _, task := range tasks {
-				  r = append(r, NewWorkflowTask(&task))
-				}
-
-				But that passed a pointer to the value of task, which changed with iteration
-				So I ended up with a bunch of workflow tasks that all pointed
-				to this last task in the list.
-				This bites me. Every. Single. Time.
-			*/
-			for idx := range tasks {
-				t := NewWorkflowTask(&tasks[idx]).(*workflowTaskImpl)
-				t.monitorID = w.monitorID()
-				r = append(r, t)
-			}
-			w.Tasks = r
 		}
+		r := []WorkflowTask{}
+		/*
+			BEWARE THE GOLANG ITERATE BY VALUE. It bit me right here.
+			Old code looked like this:
+
+			for _, task := range tasks {
+			  r = append(r, NewWorkflowTask(&task))
+			}
+
+			But that passed a pointer to the value of task, which changed with iteration
+			So I ended up with a bunch of workflow tasks that all pointed
+			to this last task in the list.
+			This bites me. Every. Single. Time.
+		*/
+		for idx := range tasks {
+			t := NewWorkflowTask(&tasks[idx]).(*workflowTaskImpl)
+			t.monitorID = w.monitorID()
+			r = append(r, t)
+		}
+		w.Tasks = r
 	}
-	return w.Tasks, nil
+	return slices.Clone(w.Tasks), nil
 }
 
 func NewRunWorkflow(w *model.Workflow) *wkflImpl {

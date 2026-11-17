@@ -14,6 +14,51 @@ import (
 	"github.com/google/uuid"
 )
 
+// gatedWaitExec holds its workflow Running until a test releases it, so that
+// assertions about "a workflow that is running" cannot lose a race with a
+// workflow that finishes in ten milliseconds.
+const gatedWaitExec model.TaskExecutor = "GatedWait"
+
+var taskGate = make(chan struct{})
+
+type gatedWaitRunner struct{ task WorkflowTask }
+
+func (g *gatedWaitRunner) Name() string                   { return string(gatedWaitExec) }
+func (g *gatedWaitRunner) ExpectedRuntime() time.Duration { return taskTime }
+func (g *gatedWaitRunner) CanRetry() bool                 { return false }
+func (g *gatedWaitRunner) SetTask(t WorkflowTask)         { g.task = t }
+func (g *gatedWaitRunner) Monitor(w Workflow) error       { return g.Run(w) }
+func (g *gatedWaitRunner) Run(Workflow) error             { <-taskGate; return nil }
+
+func init() { RegisterTaskRunner(gatedWaitExec, &gatedWaitRunner{}) }
+
+// waitCache waits for the monitor to start monitoring a workflow. Submitting
+// and the polling loop both try to claim a new workflow; whichever loses
+// returns at once, so the winner's cache entry can appear a moment after
+// SubmitWorkflow returns.
+func waitCache(id string) bool {
+	for i := 0; i < 200; i++ {
+		if theDefaultMonitor().hasCache(id) {
+			return true
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return false
+}
+
+// waitNoCache waits for the monitor to drop a finished workflow. The status
+// is written before the monitor learns the run ended, so the entry goes a
+// moment after the workflow reports itself finished.
+func waitNoCache(id string) bool {
+	for i := 0; i < 200; i++ {
+		if !theDefaultMonitor().hasCache(id) {
+			return true
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return false
+}
+
 const (
 	waitTaskExec           model.TaskExecutor = "WaitTask"
 	setTaskDataExec        model.TaskExecutor = "Seting Task Data"
@@ -532,7 +577,7 @@ func TestMonitorWorkflow(t *testing.T) {
 				NewRunWorkflow(loaded).GetMessage())
 		}
 		//make sure we're not currently monitoring this workflow. We shouldn't be
-		if theDefaultMonitor().hasCache(loaded.Id.String()) {
+		if !waitNoCache(loaded.Id.String()) {
 			t.Errorf("We're still monitoring workflow %s in status %s even though we should be done",
 				loaded.Name,
 				loaded.Status)
@@ -590,7 +635,7 @@ func TestSimpleWorkflow(t *testing.T) {
 		Tasks: []model.Task{
 			{
 				Key:      waitKey,
-				Executor: waitTaskExec,
+				Executor: gatedWaitExec,
 				Payload:  testTaskPayload{},
 			},
 			{
@@ -615,16 +660,17 @@ func TestSimpleWorkflow(t *testing.T) {
 			t.Errorf("There should be an available workflow, but there, like wasn't")
 		}
 		//it should be in the monitor cache
-		if !theDefaultMonitor().hasCache(nodeps.Id.String()) {
+		if !waitCache(nodeps.Id.String()) {
 			t.Errorf("Workflow %s should be in the monitor cache, but it's not", nodeps.Id)
 		}
 
+		close(taskGate) //the gated task, and so the workflow, may now finish
 		waitForWorkflow(t, nodeps.Id)
 		if loaded, e := loadWorkflow(nodeps.Id); e != nil {
 			t.Error(e)
 		} else {
 			//we should no longer be monitoring
-			if theDefaultMonitor().hasCache(loaded.Id.String()) {
+			if !waitNoCache(loaded.Id.String()) {
 				t.Errorf("Workflow %s should be removed from the monitor cache, but it's still there",
 					loaded.Id)
 			}

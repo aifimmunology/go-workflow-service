@@ -49,7 +49,6 @@ type taskTuple struct {
 }
 
 func TestHTTPPollerTaskRunner_DirectUnit_Failure(t *testing.T) {
-	setupHTTPTestEnvironment()
 
 	// Set shorter poll interval for testing
 	originalInterval := HTTPPollInterval
@@ -91,7 +90,6 @@ func TestHTTPPollerTaskRunner_DirectUnit_Failure(t *testing.T) {
 }
 
 func TestHTTPPollerTaskRunner_DirectUnit_Success(t *testing.T) {
-	setupHTTPTestEnvironment()
 
 	// Set shorter poll interval for testing
 	originalInterval := HTTPPollInterval
@@ -132,7 +130,6 @@ func TestHTTPPollerTaskRunner_DirectUnit_Success(t *testing.T) {
 }
 
 func TestHTTPPollerTaskRunner_Integration_StatusTransition(t *testing.T) {
-	setupHTTPTestEnvironment()
 
 	// Set shorter poll interval for testing
 	originalInterval := HTTPPollInterval
@@ -234,7 +231,6 @@ func TestHTTPTaskPayload_CanRetry(t *testing.T) {
 }
 
 func TestHTTPTaskRunner_DirectUnit_Failure(t *testing.T) {
-	setupHTTPTestEnvironment()
 
 	// Create a test server that returns error
 	server := createErrorServer()
@@ -274,7 +270,6 @@ func TestHTTPTaskRunner_DirectUnit_Failure(t *testing.T) {
 
 // Test the HTTP task runner directly with mocked dependencies
 func TestHTTPTaskRunner_DirectUnit_Success(t *testing.T) {
-	setupHTTPTestEnvironment()
 
 	// Create a test server that returns success
 	server := createSuccessServer()
@@ -541,19 +536,6 @@ func createSuccessServer() *httptest.Server {
 		w.WriteHeader(http.StatusOK)
 		json.NewEncoder(w).Encode(testResponseData)
 	}))
-}
-
-// Test setup - similar to workflow_test.go TestMain
-func setupHTTPTestEnvironment() {
-
-	// Start workflow monitor with fast polling for tests
-	pollInterval = time.Millisecond
-	go MonitorWorkflows(workflowTestingClass)
-	time.Sleep(time.Millisecond) // Let monitor initialize
-
-	// Register HTTP runners for testing
-	RegisterTaskRunner(model.HTTPExecutor, &httpTaskRunner{})
-	RegisterTaskRunner(model.HTTPPollerExecutor, &httpPollerTaskRunner{})
 }
 
 func submitAndValidate(t *testing.T,

@@ -176,8 +176,17 @@ func TestTwoMonitorsRunEachWorkflowOnce(t *testing.T) {
 		if n := timesRun(fmt.Sprintf("once-%d", i)); n != 1 {
 			t.Errorf("workflow %s task ran %d times", w.Name, n)
 		}
-		if done, _ := loadWorkflow(w.Id); done.ClaimedBy != "" {
-			t.Errorf("workflow %s still claimed by %q after finishing", w.Name, done.ClaimedBy)
+		// the status is written before the lease is released, so wait for it
+		var claimedBy string
+		for i := 0; i < 200; i++ {
+			done, _ := loadWorkflow(w.Id)
+			if claimedBy = done.ClaimedBy; claimedBy == "" {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if claimedBy != "" {
+			t.Errorf("workflow %s still claimed by %q after finishing", w.Name, claimedBy)
 		}
 	}
 }

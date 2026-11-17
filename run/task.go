@@ -3,7 +3,10 @@ package run
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"reflect"
+	"slices"
+	"sync"
 	"time"
 
 	"github.com/aifimmunology/go-workflow-service/internal/log"
@@ -55,13 +58,34 @@ type workflowTaskImpl struct {
 	Data *model.Data `json:"data"`
 
 	monitorID string // for messages: which monitor ran this
+
+	// A task is touched by its own goroutine, its workflow's other tasks (when
+	// they read each other's output for template variables) and the workflow
+	// itself, so all access goes through mu. Exported methods lock; the
+	// *Locked helpers assume it is held.
+	mu sync.Mutex
+}
+
+// MarshalJSON snapshots the task under its lock.
+func (t *workflowTaskImpl) MarshalJSON() ([]byte, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	type plain struct {
+		Task *model.Task `json:"task"`
+		Data *model.Data `json:"data"`
+	}
+	return json.Marshal(plain{t.Task, t.Data})
 }
 
 func (t *workflowTaskImpl) AlwaysRun() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	return t.Task.AlwaysRun
 }
 
 func (t *workflowTaskImpl) CanFail() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	return t.Task.CanFail
 }
 
@@ -77,22 +101,32 @@ func (t *workflowTaskImpl) ChildWorkflowId() (uuid.UUID, error) {
 }
 
 func (t *workflowTaskImpl) DependsOn() []string {
-	return t.Task.DependsOn
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return slices.Clone(t.Task.DependsOn)
 }
 
 func (t *workflowTaskImpl) EndTime() time.Time {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	return t.Task.EndTime
 }
 
 func (t *workflowTaskImpl) ExpectedDuration() time.Duration {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	return time.Duration(t.Task.ExpectedRunMinutes) * time.Minute
 }
 
 func (t *workflowTaskImpl) GetId() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	return t.Task.Id.String()
 }
 
 func (t *workflowTaskImpl) GetMessage() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	if len(t.Task.Messages) > 0 {
 		return t.Task.Messages[len(t.Task.Messages)-1].Message
 	}
@@ -100,10 +134,19 @@ func (t *workflowTaskImpl) GetMessage() string {
 }
 
 func (t *workflowTaskImpl) GetMessages() []model.WorkflowMessage {
-	return t.Task.Messages
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return slices.Clone(t.Task.Messages)
 }
 
 func (t *workflowTaskImpl) GetOutput() model.DataMap {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return maps.Clone(t.outputLocked())
+}
+
+// outputLocked loads the output data if needed and returns the live map.
+func (t *workflowTaskImpl) outputLocked() model.DataMap {
 	if t.Data == nil {
 		if t.Task.OutputDataId == uuid.Nil {
 			t.Data = &model.Data{Class: WorkflowTaskDataClass, D: model.DataMap{}}
@@ -114,21 +157,28 @@ func (t *workflowTaskImpl) GetOutput() model.DataMap {
 			t.Data = d
 		}
 	}
+	if t.Data.D == nil {
+		t.Data.D = model.DataMap{}
+	}
 	return t.Data.D
 }
 
 func (t *workflowTaskImpl) GetStatus(reload ...bool) model.Status {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	if len(reload) > 0 && reload[0] {
-		t.reload()
+		t.reloadLocked()
 	}
 	return t.Task.Status
 }
 
 func (t *workflowTaskImpl) GetTags() map[string]string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	if t.Task.Tags == nil {
 		return map[string]string{}
 	}
-	return t.Task.Tags
+	return maps.Clone(t.Task.Tags)
 }
 
 func (t *workflowTaskImpl) IsChildWorkflow() bool {
@@ -139,14 +189,19 @@ func (t *workflowTaskImpl) IsChildWorkflow() bool {
 }
 
 func (t *workflowTaskImpl) Key() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	return t.Task.Key
 }
 
 // load task should take the task payload and load into the delivered object
 // e.g. argo workflow, cloudrun service spec
 func (t *workflowTaskImpl) LoadConfig(target any) error {
-	if b, e := json.Marshal(t.Task.Payload); e != nil {
-		return fmt.Errorf("could not mashal payload %v into bytes. %s", t.Task.Payload, e.Error())
+	t.mu.Lock()
+	payload := t.Task.Payload
+	t.mu.Unlock()
+	if b, e := json.Marshal(payload); e != nil {
+		return fmt.Errorf("could not mashal payload %v into bytes. %s", payload, e.Error())
 	} else if je := json.Unmarshal(b, target); je != nil {
 		return fmt.Errorf("could not marshal %s into target of type %T. %s", string(b), target, je.Error())
 	}
@@ -154,22 +209,33 @@ func (t *workflowTaskImpl) LoadConfig(target any) error {
 }
 
 func (t *workflowTaskImpl) Payload() any {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	return t.Task.Payload
 }
 
 func (t *workflowTaskImpl) Runner() (TaskRunner, error) {
-	if t.Task.Executor == "" {
-		return nil, fmt.Errorf("task executor for %s was not set", t.Key())
+	t.mu.Lock()
+	key, exec, task := t.Task.Key, t.Task.Executor, t.Task
+	t.mu.Unlock()
+	if exec == "" {
+		return nil, fmt.Errorf("task executor for %s was not set", key)
 	}
-	if runner, e := getTaskRunner(t.Task); e != nil {
+	runner, e := getTaskRunner(task)
+	if e != nil {
 		return nil, e
-	} else {
-		runner.SetTask(t)
-		return runner, nil
 	}
+	runner.SetTask(t)
+	return runner, nil
 }
 
 func (t *workflowTaskImpl) Save() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.saveLocked()
+}
+
+func (t *workflowTaskImpl) saveLocked() {
 	if id, e := saveDataInternal(t.Task.OutputDataId, t.Data); e != nil {
 		log.Main.Error("Failed to save task data",
 			log.D{"error": e.Error(), "task": t.Task.Id.String(), "key": t.Task.Key})
@@ -182,29 +248,35 @@ func (t *workflowTaskImpl) Save() {
 }
 
 func (t *workflowTaskImpl) SetMessage(msg string) {
-	t.reload()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.reloadLocked()
 	t.Task.Messages = append(
 		t.Task.Messages,
 		model.WorkflowMessage{Message: fmt.Sprintf("%s via monitor %s", msg, t.monitorID), Timestamp: time.Now()},
 	)
-	t.Save()
+	t.saveLocked()
 }
 
 func (t *workflowTaskImpl) SetOutput(d model.DataMap) {
-	t.reload()
-	if t.Data == nil {
-		t.GetOutput()
-	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.reloadLocked()
+	t.outputLocked()
 	t.Data.Merge(d)
-	t.Save()
+	t.saveLocked()
 }
 
 func (t *workflowTaskImpl) SetPayload(p any) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	t.Task.SetPayload(p)
-	t.Save()
+	t.saveLocked()
 }
 
 func (t *workflowTaskImpl) SetStatus(status model.Status) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	if t.Task.Status != status {
 		//if we're starting or ending, set the appropriate timestamps
 		if status == model.StatusRunning {
@@ -221,29 +293,35 @@ func (t *workflowTaskImpl) SetStatus(status model.Status) {
 		}
 	}
 	t.Task.Status = status
-	t.Save()
+	t.saveLocked()
 }
 
 func (t *workflowTaskImpl) SetTag(k, v string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	if t.Task.Tags == nil {
 		t.Task.Tags = map[string]string{}
 	}
 	t.Task.Tags[k] = v
-	t.Save()
+	t.saveLocked()
 }
 
 func (t *workflowTaskImpl) StartTime() time.Time {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	return t.Task.StartTime
 }
 
 func (t *workflowTaskImpl) Timeout() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	if t.Task.TimeoutMinutes > 0 {
 		return t.Task.TimeoutMinutes
 	}
 	return DefaultTaskTimeoutMins
 }
 
-func (t *workflowTaskImpl) reload() {
+func (t *workflowTaskImpl) reloadLocked() {
 	if tm, e := loadTask(t.Task.Id); e != nil {
 		log.Main.Error("Failed to reload task.", log.D{"error": e.Error(), "task": t.Task.Id, "key": t.Task.Key})
 	} else {
