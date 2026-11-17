@@ -44,6 +44,9 @@ type WorkflowTask interface {
 	SetOutput(model.DataMap)
 	GetTags() map[string]string
 	SetTag(string, string)
+	Attempt() int
+	SetAttempt(int)
+	RetryPolicy() *model.RetryPolicy
 	StartTime() time.Time
 	EndTime() time.Time
 	ExpectedDuration() time.Duration
@@ -75,6 +78,30 @@ func (t *workflowTaskImpl) MarshalJSON() ([]byte, error) {
 		Data *model.Data `json:"data"`
 	}
 	return json.Marshal(plain{t.Task, t.Data})
+}
+
+func (t *workflowTaskImpl) Attempt() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.Task.Attempt
+}
+
+func (t *workflowTaskImpl) SetAttempt(n int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.Task.Attempt = n
+	t.saveLocked()
+}
+
+// RetryPolicy is the policy the task itself sets, or nil.
+func (t *workflowTaskImpl) RetryPolicy() *model.RetryPolicy {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.Task.Retry == nil {
+		return nil
+	}
+	p := *t.Task.Retry
+	return &p
 }
 
 func (t *workflowTaskImpl) AlwaysRun() bool {
@@ -377,9 +404,11 @@ func succeedTask(task WorkflowTask, m ...string) {
 	}
 }
 
+// taskCanRetry: a task left "failed, will retry" (its monitor stopped while
+// it waited out a backoff) is run again; every other finished status is final
+// until the workflow is resumed or reset.
 func taskCanRetry(task WorkflowTask) bool {
-	s := task.GetStatus(true)
-	return s == model.StatusSkipped || s == model.StatusSoftFailed
+	return task.GetStatus(true) == model.StatusSoftFailed
 }
 
 func taskIsFinished(task WorkflowTask) bool {

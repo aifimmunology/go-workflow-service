@@ -25,6 +25,11 @@ type Task struct {
 	TimeoutMinutes     int               `json:"timeoutMinutes" bson:"timeoutMinutes" yaml:"timeoutMinutes"`
 	Messages           []WorkflowMessage `json:"messages" bson:"messages" yaml:"messages" gorm:"serializer:json"`
 	Tags               map[string]string `json:"tags" bson:"tags" yaml:"tags" gorm:"serializer:json"`
+	// Retry overrides the runner's default retry behaviour; see RetryPolicy.
+	Retry *RetryPolicy `json:"retry,omitempty" bson:"retry,omitempty" yaml:"retry,omitempty" gorm:"serializer:json"`
+	// Attempt counts the tries made so far. It is the engine's, and is reset
+	// when the workflow is resumed or reset.
+	Attempt int `json:"attempt" bson:"attempt" yaml:"-"`
 	// Data is accepted when a workflow is submitted to the run engine and is
 	// stored separately as a Data record; it is never persisted on the task.
 	Data DataMap `json:"data,omitempty" bson:"-" yaml:"data" gorm:"-"`
@@ -56,6 +61,12 @@ func (t *Task) ValidateCreate() error {
 	if t.Key == "" {
 		return interlocutor.ValidationFailed("task unique key was not set")
 	}
+	if t.Retry != nil {
+		if e := t.Retry.Validate(); e != nil {
+			return e
+		}
+	}
+	t.Attempt = 0
 	if t.Status == "" {
 		t.Status = StatusReady
 	} else if !t.Status.IsValid() {

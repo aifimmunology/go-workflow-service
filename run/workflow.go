@@ -32,7 +32,6 @@ type Workflow interface {
 	CreateDate() time.Time
 	WorkflowTasks() ([]WorkflowTask, error)
 	Finished() bool
-	CanRetry() bool
 	GetTags() map[string]string
 	GetTask(string) (WorkflowTask, error)
 	GetStatus() model.Status
@@ -101,12 +100,6 @@ func (w *wkflImpl) AddTask(t *model.Task) error {
 	w.Wkfl.TaskIds = append(w.Wkfl.TaskIds, t.Id)
 	w.saveLocked()
 	return nil
-}
-
-func (w *wkflImpl) CanRetry() bool {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return !w.Wkfl.NoRetries
 }
 
 func (w *wkflImpl) CreateDate() time.Time {
@@ -337,16 +330,6 @@ func (w *wkflImpl) SetStatus(s model.Status) {
 	w.Wkfl.Status = s
 	w.saveLocked()
 	w.mu.Unlock()
-	if s == model.StatusReady {
-		// (takes the lock itself, so only after we have let go of it)
-		if e := resetWorkflowTasks(w); e != nil {
-			//Log this, but if this fails, many other things will fail
-			log.Main.Error("Unable to reset workflow task statuses",
-				log.D{
-					"workflow": w.GetId(),
-					"error":    e.Error()})
-		}
-	}
 }
 
 func (w *wkflImpl) SetTag(key, val string) {
@@ -443,25 +426,6 @@ func (m *Monitor) newWorkflow(w *model.Workflow) *wkflImpl {
 func hardFailWorkflow(wkfl Workflow, e error) {
 	wkfl.SetMessage(e.Error())
 	wkfl.SetStatus(model.StatusHardFailed)
-}
-
-// For when we are retrying workflows.
-// Set all process statuses to Ready
-func resetWorkflowTasks(wkfl Workflow) error {
-	if ts, e := wkfl.WorkflowTasks(); e != nil {
-		return e
-	} else {
-		for _, t := range ts {
-			t.SetStatus(model.StatusReady)
-		}
-		wkfl.Reload()
-	}
-	return nil
-}
-
-func softFailWorkflow(wkfl Workflow, e error) {
-	wkfl.SetMessage(e.Error())
-	wkfl.SetStatus(model.StatusSoftFailed)
 }
 
 func startWorkflow(wkfl Workflow) {

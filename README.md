@@ -70,6 +70,36 @@ deleted again and the request fails with the reason. `POST /task` does the
 same for a task's `data`. Inline `tasks` and `data` are accepted on create
 only, and are never echoed back; use the task and data endpoints afterwards.
 
+## Retries, resume and reset
+
+**Retries belong to tasks.** A task that fails is retried according to its `retry` policy:
+
+```yaml
+- key: fetch
+  executor: HTTP
+  retry: {maxAttempts: 4, backoffSeconds: 5, factor: 2, maxBackoffSeconds: 120}
+```
+
+`maxAttempts` counts every try, the first included; `1` means no retries. A task that sets no
+policy gets its runner's default: 3 attempts with 5s/10s backoff for runners that are safe to
+repeat, a single attempt for the rest. The `HTTP` executor already retries each request itself
+(the payload's `retries`), and `Argo` retries inside the cluster (a template's `retryStrategy`),
+so neither adds engine attempts unless the task sets a `retry` policy. A runner can mark an error
+permanent (`run.Permanent(err)`) when the same input would fail again: a bad payload, an unknown
+template, a 4xx. Those are never retried. `attempt` on the task shows the tries so far.
+
+**The engine never re-runs a workflow by itself.** When a task is out of attempts the workflow
+fails. Two explicit operations restart one:
+
+| Request | Effect |
+|---|---|
+| `POST /workflow/{id}/resume` | for a `Failed` or `Canceled` workflow: failed and skipped tasks go back to `Ready` (attempts cleared), succeeded tasks keep their results, the workflow goes back to `Ready` and runs again |
+| `POST /workflow/{id}/reset` | every task and the workflow go back to `Ready` and run from the beginning. Data written by the earlier run is left in place |
+
+Both answer `409` if a monitor currently holds the workflow (try again when it has stopped), and
+`404` for an unknown workflow. Tasks may run more than once across a resume or reset, so make
+them idempotent where you can.
+
 ## Argo Workflows (optional)
 
 `contrib/argo` runs a task as an [Argo Workflows](https://argo-workflows.readthedocs.io/)

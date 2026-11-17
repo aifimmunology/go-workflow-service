@@ -232,7 +232,7 @@ func (h *httpPollerTaskRunner) Run(w Workflow) error {
 				}
 			}
 			for _, c := range pl.Failure {
-				if r, e := evalJsonPathString(c, dm); e != nil {
+				if r, e := evalFailureCondition(c, dm); e != nil {
 					//WORKFLOW IS MISCONFIGURED. YOU SUCK AGAIN
 					log.Main.Warning("Unable to evaluate failure condition for poll task!",
 						log.D{"error": e.Error(), "task": h.task.Key(), "workflow": w.GetId()})
@@ -318,7 +318,10 @@ func (h *httpTaskRunner) Name() string {
 }
 
 func (httpTaskRunner) CanRetry() bool {
-	return true
+	// The runner already retries each request itself (the payload's
+	// retries, with backoff), so the engine adds no further attempts unless
+	// the task sets its own retry policy.
+	return false
 }
 
 func (httpTaskRunner) ExpectedRuntime() time.Duration {
@@ -337,9 +340,9 @@ func (h *httpTaskRunner) Run(w Workflow) error {
 	defer cancel()
 	pl := HttpTaskPayload{}
 	if e := h.task.LoadConfig(&pl); e != nil {
-		return e
+		return Permanent(e)
 	} else if ve := pl.Validate(); ve != nil {
-		return ve
+		return Permanent(ve)
 	}
 	bf := defaultBackoff
 	backoff := func() {
@@ -487,6 +490,18 @@ func evalJsonPathString(exprStr string, data map[string]any) (bool, error) {
 			exprStr,
 			result)
 	}
+}
+
+// evalFailureCondition is evalJsonPathString for a poller's failure
+// conditions. A failure condition names a field that only a failed response
+// has (e.g. $.error == true), so a response without the field means "not
+// failed" and not "the condition is broken".
+func evalFailureCondition(expr string, data map[string]any) (bool, error) {
+	r, e := evalJsonPathString(expr, data)
+	if e != nil && strings.Contains(e.Error(), "unknown key") {
+		return false, nil
+	}
+	return r, e
 }
 
 func validateURL(u string) error {

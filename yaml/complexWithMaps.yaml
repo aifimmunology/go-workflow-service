@@ -1,6 +1,5 @@
 class: ${workflowClass}
 name: Dash App Build And Deploy
-noRetries: true
 tags:
     accountGuid: ${accountGuid}
     projectGuid: ${projectGuid}

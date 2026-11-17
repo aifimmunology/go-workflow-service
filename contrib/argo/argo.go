@@ -43,6 +43,7 @@ import (
 	"github.com/argoproj/argo-workflows/v3/pkg/apis/workflow/v1alpha1"
 	"github.com/argoproj/argo-workflows/v3/pkg/client/clientset/versioned"
 	typed "github.com/argoproj/argo-workflows/v3/pkg/client/clientset/versioned/typed/workflow/v1alpha1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
@@ -129,9 +130,13 @@ func namespace() string {
 
 type taskRunner struct{ task run.WorkflowTask }
 
-func (*taskRunner) Name() string                    { return string(Executor) }
-func (*taskRunner) ExpectedRuntime() time.Duration  { return defaultRuntime }
-func (*taskRunner) CanRetry() bool                  { return true }
+func (*taskRunner) Name() string                   { return string(Executor) }
+func (*taskRunner) ExpectedRuntime() time.Duration { return defaultRuntime }
+
+// CanRetry is false: Argo retries inside the cluster (a template's own
+// retryStrategy), so the engine adds no attempts of its own. A task can still
+// ask for them with its own `retry` policy.
+func (*taskRunner) CanRetry() bool                  { return false }
 func (t *taskRunner) SetTask(task run.WorkflowTask) { t.task = task }
 func (t *taskRunner) Monitor(w run.Workflow) error  { return t.run(w, true) }
 func (t *taskRunner) Run(w run.Workflow) error      { return t.run(w, false) }
@@ -154,15 +159,20 @@ func (t *taskRunner) run(_ run.Workflow, resume bool) error {
 	if !has || !resume {
 		var p Payload
 		if err := t.task.LoadConfig(&p); err != nil {
-			return err
+			return run.Permanent(err)
 		}
 		wf, err := p.build()
 		if err != nil {
-			return err
+			return run.Permanent(err)
 		}
 		created, err := client.Create(ctx, wf, meta.CreateOptions{})
 		if err != nil {
-			return fmt.Errorf("could not create argo workflow: %w", err)
+			err = fmt.Errorf("could not create argo workflow: %w", err)
+			if apierrors.IsNotFound(err) || apierrors.IsInvalid(err) || apierrors.IsForbidden(err) ||
+				apierrors.IsUnauthorized(err) || apierrors.IsBadRequest(err) {
+				return run.Permanent(err) // retrying the same request cannot help
+			}
+			return err
 		}
 		name = created.Name
 		t.task.SetTag(WorkflowTag, name)

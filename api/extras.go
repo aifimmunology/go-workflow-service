@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/aifimmunology/go-interlocutor"
 	"net/http"
 	"time"
 
@@ -115,5 +116,34 @@ func workflowEvents(w http.ResponseWriter, r *http.Request) {
 			return
 		case <-time.After(SSEInterval):
 		}
+	}
+}
+
+// workflowRestart returns the handler for POST /workflow/{id}/resume and
+// /reset.
+func workflowRestart(op func(uuid.UUID) (*model.Workflow, error)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id, err := pathID(r)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "id is not a valid UUID")
+			return
+		}
+		wf, err := op(id)
+		if err != nil {
+			code := http.StatusInternalServerError
+			switch interlocutor.KindOf(err) {
+			case interlocutor.KindNotFound:
+				code = http.StatusNotFound
+			case interlocutor.KindConflict:
+				code = http.StatusConflict
+			case interlocutor.KindBadRequest:
+				code = http.StatusBadRequest
+			}
+			writeErr(w, code, err.Error())
+			return
+		}
+		hideInternals(r, wf)
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(wf)
 	}
 }

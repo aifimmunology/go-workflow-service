@@ -336,6 +336,7 @@ func TestDependentWorkflow(t *testing.T) {
 				Key:       retryKey,
 				Executor:  retryTaskExec,
 				DependsOn: []string{copyKey},
+				Retry:     &model.RetryPolicy{MaxAttempts: 2, BackoffSeconds: 1},
 			},
 			{
 				Key:       copyTaskToWkflKey,
@@ -439,8 +440,7 @@ func TestFailingWorkflow(t *testing.T) {
 	if loaded, e := loadWorkflow(failWkfl.Id); e != nil {
 		t.Error(e)
 	} else {
-		if loaded.Status != model.StatusSoftFailed &&
-			loaded.Status != model.StatusHardFailed {
+		if loaded.Status != model.StatusHardFailed {
 			t.Errorf("Workflow %s status was %s. %s. It should have failed.",
 				loaded.Name,
 				loaded.Status,

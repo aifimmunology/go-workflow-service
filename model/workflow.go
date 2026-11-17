@@ -24,7 +24,6 @@ type Workflow struct {
 	AuditInfo Audit             `json:"auditInfo" bson:"auditInfo" yaml:"auditInfo" gorm:"serializer:json"`
 	Name      string            `json:"name" bson:"name" yaml:"name" gorm:"index"`
 	Class     string            `json:"class" bson:"class" yaml:"class" gorm:"index"`
-	NoRetries bool              `json:"noRetries" bson:"noRetries" yaml:"noRetries"`
 	Tags      map[string]string `json:"tags" bson:"tags" yaml:"tags" gorm:"serializer:json"`
 	Status    Status            `json:"status" bson:"status" yaml:"status" gorm:"index"`
 	Messages  []WorkflowMessage `json:"messages" bson:"messages" yaml:"messages" gorm:"serializer:json"`

@@ -77,9 +77,8 @@ func TestHTTPPollerTaskRunner_DirectUnit_Failure(t *testing.T) {
 
 	submitAndValidate(t,
 		&model.Workflow{
-			NoRetries: true,
-			Name:      "HTTP Poller Failure",
-			Class:     workflowTestingClass,
+			Name:  "HTTP Poller Failure",
+			Class: workflowTestingClass,
 			Tasks: []model.Task{
 				task,
 			},
@@ -250,9 +249,8 @@ func TestHTTPTaskRunner_DirectUnit_Failure(t *testing.T) {
 		Payload:  payload,
 		Executor: model.HTTPExecutor}
 	wkfl := &model.Workflow{
-		NoRetries: true,
-		Name:      "HTTP Failure",
-		Class:     workflowTestingClass,
+		Name:  "HTTP Failure",
+		Class: workflowTestingClass,
 		Tasks: []model.Task{
 			task,
 		}}

@@ -1,6 +1,5 @@
 class: demo test
 name: Dash App Build And Deploy
-noRetries: true
 tags:
     accountGuid: b7b733db-cba2-4f28-b663-557d58d9092a
     projectGuid: 2002a767-2573-4b35-a1b4-886aefc26c69

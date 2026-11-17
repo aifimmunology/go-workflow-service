@@ -48,7 +48,9 @@ func NewRouter(s *store.Stores) *interlocutor.Router {
 	rt.Mount(resource[model.Workflow](WorkflowPath, workflowStore{s.Workflows}).
 		Postprocess(hideInternals).
 		Handle("GET /{id}/full", workflowFull).
-		Handle("GET /{id}/events", workflowEvents))
+		Handle("GET /{id}/events", workflowEvents).
+		Handle("POST /{id}/resume", workflowRestart(run.ResumeWorkflow)).
+		Handle("POST /{id}/reset", workflowRestart(run.ResetWorkflow)))
 	rt.Mount(resource[model.Task](TaskPath, taskStore{s.Tasks}).
 		Handle("GET /{id}/logs", taskLogs))
 	rt.Mount(resource[model.Data](DataPath, s.Data))

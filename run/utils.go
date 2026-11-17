@@ -333,8 +333,7 @@ func getAvailableWorkflows(class string) ([]model.Workflow, error) {
 	f := interlocutor.Filter{
 		"status": map[string]any{"$in": []any{
 			string(model.StatusReady),
-			string(model.StatusRunning),
-			string(model.StatusSoftFailed)}}}
+			string(model.StatusRunning)}}}
 	if class != "" { // empty class monitors every class
 		f["class"] = class
 	}

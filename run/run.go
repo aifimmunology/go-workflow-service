@@ -78,6 +78,9 @@ func theDefaultMonitor() *Monitor {
 
 var pollInterval = time.Duration(10) * time.Second
 
+// retrySleep waits out a retry backoff; tests replace it.
+var retrySleep = time.Sleep
+
 type taskDone struct {
 	key     string
 	e       error
@@ -162,19 +165,11 @@ func (m *Monitor) launch(w *model.Workflow) bool {
 	// we hold the lease now; look at the workflow as it is now, not as it was polled
 	loaded, err := loadWorkflow(w.Id)
 	runw := m.newWorkflow(loaded)
-	if err != nil || (loaded.Status != model.StatusReady && loaded.Status != model.StatusRunning &&
-		loaded.Status != model.StatusSoftFailed) {
+	if err != nil || (loaded.Status != model.StatusReady && loaded.Status != model.StatusRunning) {
 		release(w.Id, m.ID)
 		return false
 	}
 	runw.owner = m.ID
-	if loaded.Status == model.StatusSoftFailed && loaded.NoRetries {
-		log.Main.Info("Workflow set for no retries, hard-failing",
-			log.D{"name": loaded.Name, "id": loaded.Id.String()})
-		hardFailWorkflow(runw, fmt.Errorf("no retries flag was set"))
-		release(w.Id, m.ID)
-		return true
-	}
 	m.writeCache(loaded.Id.String())
 	log.Main.Info("Workflow monitor initiating run of workflow",
 		log.D{"monitor": m.ID, "workflow": loaded.Name, "id": loaded.Id, "status": loaded.Status})
@@ -313,7 +308,6 @@ func (m *Monitor) doRunTask(
 			task = ut
 		}
 	}
-	isRetry := false
 	//did it somehow finish while we were waiting?
 	if taskIsFinished(task) {
 		log.Main.Info("Task has been run already",
@@ -323,13 +317,12 @@ func (m *Monitor) doRunTask(
 				"workflow":  workflow.GetId(),
 				"status":    task.GetStatus()})
 		if taskCanRetry(task) {
-			log.Main.Info("Task in re-runnable status. Will re-run task",
+			log.Main.Info("Task was waiting to be retried. Will run it again",
 				log.D{
 					"monitorId": m.ID,
 					"task":      task.Key(),
 					"workflow":  workflow.GetId(),
 					"status":    task.GetStatus()})
-			isRetry = true
 		} else {
 			//otherwise there's nothing for us to do here
 			if task.GetStatus() != model.StatusSucceeded {
@@ -397,66 +390,64 @@ func (m *Monitor) doRunTask(
 				"workflow":  workflow.WorkflowName(),
 				"task":      task.Key(),
 				"runner":    r.Name()})
-		var execError error
-		if mode == taskRun {
-			markTaskRunning(task)
-			execError = r.Run(workflow)
-		} else {
-			execError = r.Monitor(workflow)
-		}
-		if execError != nil {
+		policy := policyFor(task, r)
+		for {
+			attempt := task.Attempt() + 1
+			task.SetAttempt(attempt)
+			var execError error
+			if mode == taskRun {
+				markTaskRunning(task)
+				execError = r.Run(workflow)
+			} else {
+				execError = r.Monitor(workflow)
+			}
+			if execError == nil {
+				succeedTask(task,
+					fmt.Sprintf("Task %s with runner %s was successful",
+						task.Key(),
+						r.Name()))
+				log.Main.Info("Workflow task successful",
+					log.D{
+						"mode":                   mode,
+						"workflow":               workflow.GetId(),
+						"task":                   task.Key(),
+						"taskId":                 task.GetId(),
+						"attempt":                attempt,
+						"runtimeDurationSeconds": int(task.EndTime().Sub(task.StartTime()).Seconds()),
+					})
+				finalStatus = nil
+				return
+			}
 			log.Main.Info("Workflow task failed",
 				log.D{
 					"mode":     mode,
 					"workflow": workflow.GetId(),
 					"task":     task.Key(),
+					"attempt":  attempt,
 					"error":    execError.Error()})
-			if isRetry || !r.CanRetry() {
-				//Well son, you tried and you failed.
-				//You've learned an important lesson: never try
-				log.Main.Info("Task failed and cannot be retried. Marking as hard failure",
-					log.D{
-						"mode":           mode,
-						"wasRetry":       isRetry,
-						"runner":         r.Name(),
-						"runnerCanRetry": r.CanRetry(),
-						"workflow":       workflow.GetId(),
-						"task":           task.Key(),
-						"error":          execError.Error()})
+			lost := false
+			if l, ok := workflow.(interface{ Lost() bool }); ok {
+				lost = l.Lost()
+			}
+			if IsPermanent(execError) || attempt >= policy.MaxAttempts || lost {
+				switch {
+				case IsPermanent(execError):
+					log.Main.Info("Task failed permanently; not retrying",
+						log.D{"workflow": workflow.GetId(), "task": task.Key(), "error": execError.Error()})
+				case attempt > 1:
+					execError = fmt.Errorf("giving up after %d attempts: %w", attempt, execError)
+				}
 				hardFailTask(task, execError)
-			} else {
-				//we can retry this task. So we:
-				// - mark the soft failure
-				// - log the error and the fact that we're retrying
-				// - suspend the alerting of downstream tasks
-				// - hope that the retry goes better than this one did
-				// - if it doesn't, well, then we hard fail it and move on with our lives
-				softFailTask(task, execError)
-				log.Main.Info("Task failed but can be retried. Marking as soft failure",
-					log.D{
-						"mode":     mode,
-						"workflow": workflow.GetId(),
-						"task":     task.Key(),
-						"error":    execError.Error()})
-				doSendNotification = false
-				m.doRunTask(mode, task, workflow, nil, sends, allDone)
+				finalStatus = execError
 				return
 			}
-			finalStatus = execError
-		} else {
-			succeedTask(task,
-				fmt.Sprintf("Task %s with runner %s was successful",
-					task.Key(),
-					r.Name()))
-			log.Main.Info("Workflow task successful",
-				log.D{
-					"mode":                   mode,
-					"workflow":               workflow.GetId(),
-					"task":                   task.Key(),
-					"taskId":                 task.GetId(),
-					"runtimeDurationSeconds": int(task.EndTime().Sub(task.StartTime()).Seconds()),
-				})
-			finalStatus = nil
+			// Another attempt: say so, wait out the backoff, run again. Always
+			// Run, never Monitor: whatever we were watching has failed.
+			wait := policy.Delay(attempt)
+			softFailTask(task, fmt.Errorf("attempt %d of %d failed: %s. Retrying in %s",
+				attempt, policy.MaxAttempts, execError, wait))
+			retrySleep(wait)
+			mode = taskRun
 		}
 	}
 }
@@ -500,38 +491,24 @@ func (m *Monitor) runWorkflow(workflow Workflow) {
 	}
 
 	//start by seeing what state we've arrived in
-	isRetry := false
 	if workflow.Finished() {
 		log.Main.Error("Received request to run workflow in non-runnable condition.",
 			log.D{
 				"workflow": workflow.WorkflowName(),
 				"status":   workflow.GetStatus()})
 		return
-	} else if workflow.GetStatus() == model.StatusSoftFailed {
-		if e := resetWorkflowTasks(workflow); e != nil {
-			//CODE IS SUPER BAD THIS SHOULD NEVER HAPPEN
-			log.Main.Error("Couldn't reset tasks for workflow retry",
-				log.D{
-					"workflow": workflow.WorkflowName(),
-					"status":   workflow.GetStatus(),
-					"error":    e.Error()})
-			hardFailWorkflow(workflow, e)
-			return
-		}
-		isRetry = true
 	}
 	log.Main.Info("Beginning run of workflow",
 		log.D{
-			"status":  workflow.GetStatus(),
-			"name":    workflow.WorkflowName(),
-			"isRetry": isRetry})
+			"status": workflow.GetStatus(),
+			"name":   workflow.WorkflowName()})
 	startWorkflow(workflow)
 	tasks, te := workflow.WorkflowTasks()
 	if te != nil {
 		//a workflow with bad tasks will never succeed
 		e := fmt.Errorf("workflow %s failed. %s", workflow.WorkflowName(), te.Error())
 		log.Main.Info("Workflow tasks failed to order, can't run",
-			log.D{"name": workflow.WorkflowName(), "error": e, "isRetry": isRetry})
+			log.D{"name": workflow.WorkflowName(), "error": e})
 		hardFailWorkflow(workflow, e)
 		return
 	}
@@ -619,11 +596,6 @@ func (m *Monitor) runWorkflow(workflow Workflow) {
 				log.D{"workflow": workflow.GetId(),
 					"task": tasks[i].Key(), "status": tasks[i].GetStatus()})
 		}
-		if isRetry {
-			//if we are retrying the whole flow, set the tasks initial status to ready
-			//'cuz, like, we're retrying here
-			tasks[i].SetStatus(model.StatusReady)
-		}
 		go m.doRunTask(mode, tasks[i], workflow, waitchans, sendchans, reportBackChan)
 		reportBack[tasks[i].Key()] = reportBackChan
 	}
@@ -659,9 +631,9 @@ func (m *Monitor) runWorkflow(workflow Workflow) {
 			"workflow": workflow.WorkflowName(),
 			"id":       workflow.GetId()})
 
-	//final status of workflow is success if everything succeeded,
-	//failure if anything failed and this is our first try
-	//hard failure if anything failed and this is our second try
+	//final status of workflow is success if everything succeeded, failure if
+	//anything failed. The engine never re-runs a workflow by itself: use
+	//resume or reset (restart.go).
 	var failures []string
 	for task, e := range taskMap {
 		if e != nil {
@@ -678,18 +650,12 @@ func (m *Monitor) runWorkflow(workflow Workflow) {
 	} else {
 		e := fmt.Errorf("workflow had failed task(s): %s",
 			strings.Join(failures, ", "))
-		if isRetry || !workflow.CanRetry() {
-			log.Main.Info("Cannot retry workflow, marking as hard failure",
-				log.D{
-					"workflow": workflow.WorkflowName(),
-					"id":       workflow.GetId(),
-					"error":    e.Error()})
-			hardFailWorkflow(workflow, e)
-		} else {
-			log.Main.Info("Workflow failed, marking workflow soft failure",
-				log.D{"workflow": workflow.WorkflowName(), "error": e.Error()})
-			softFailWorkflow(workflow, e)
-		}
+		log.Main.Info("Workflow failed",
+			log.D{
+				"workflow": workflow.WorkflowName(),
+				"id":       workflow.GetId(),
+				"error":    e.Error()})
+		hardFailWorkflow(workflow, e)
 	}
 }
 

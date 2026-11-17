@@ -143,3 +143,48 @@ func TestInlineTasksOnlyOnCreate(t *testing.T) {
 		t.Errorf("PUT created %d records", empty2)
 	}
 }
+
+func TestResumeAndResetEndpoints(t *testing.T) {
+	st := newStores(t)
+	h := api.NewRouter(st)
+	body := `{"name":"r","tasks":[{"key":"a","executor":"HTTP","payload":{"url":"http://example.com"}}]}`
+	w := do(t, h, "POST", "/workflow", "", body)
+	var wf model.Workflow
+	json.Unmarshal(w.Body.Bytes(), &wf)
+
+	// no monitor is running here, so the workflow just sits in the state we put it in
+	set := func(status model.Status) {
+		t.Helper()
+		if _, err := st.Workflows.Update(context.Background(), wf.Id,
+			interlocutor.Patch{"status": status}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// a Ready workflow can't be resumed
+	if w := do(t, h, "POST", "/workflow/"+wf.Id.String()+"/resume", "", ""); w.Code != http.StatusConflict {
+		t.Errorf("resume of a Ready workflow: %d %s", w.Code, w.Body)
+	}
+	set(model.StatusHardFailed)
+	w = do(t, h, "POST", "/workflow/"+wf.Id.String()+"/resume", "", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("resume: %d %s", w.Code, w.Body)
+	}
+	var out map[string]any
+	json.Unmarshal(w.Body.Bytes(), &out)
+	if out["status"] != "Ready" {
+		t.Errorf("resume left status %v", out["status"])
+	}
+	if _, leaked := out["claimedBy"]; leaked {
+		t.Errorf("lease fields leaked: %s", w.Body)
+	}
+	set(model.StatusSucceeded)
+	if w := do(t, h, "POST", "/workflow/"+wf.Id.String()+"/reset", "", ""); w.Code != http.StatusOK {
+		t.Errorf("reset: %d %s", w.Code, w.Body)
+	}
+	if w := do(t, h, "POST", "/workflow/00000000-0000-0000-0000-000000000001/reset", "", ""); w.Code != http.StatusNotFound {
+		t.Errorf("reset of unknown workflow: %d", w.Code)
+	}
+	if w := do(t, h, "POST", "/workflow/nope/reset", "", ""); w.Code != http.StatusBadRequest {
+		t.Errorf("reset with bad id: %d", w.Code)
+	}
+}
