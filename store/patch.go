@@ -27,6 +27,9 @@ func PatchOf(v any) interlocutor.Patch {
 		if name == "" {
 			name = f.Name
 		}
+		if f.Tag.Get("gorm") == "-" || f.Tag.Get("bson") == "-" {
+			continue // not persisted (e.g. inline Tasks and Data)
+		}
 		if f.Tag.Get("interlocutor") == "id" || f.Tag.Get("engine") == "internal" {
 			continue
 		}

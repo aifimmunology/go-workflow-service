@@ -38,7 +38,7 @@ func TestRoundTrip(t *testing.T) {
 		t.Fatalf("task without key should fail validation, got %d %s", w.Code, w.Body)
 	}
 	tid := uuid.New()
-	w := do(t, h, "POST", "/task", "", `{"id":"`+tid.String()+`","key":"build","dependsOn":["a","b"],"tags":{"k":"v"},"payload":{"x":[1,2]}}`)
+	w := do(t, h, "POST", "/task", "", `{"id":"`+tid.String()+`","key":"build","executor":"HTTP","dependsOn":["a","b"],"tags":{"k":"v"},"payload":{"x":[1,2]}}`)
 	if w.Code != 201 {
 		t.Fatalf("create task: %d %s", w.Code, w.Body)
 	}

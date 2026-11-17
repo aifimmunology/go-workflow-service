@@ -2,8 +2,10 @@ package run
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"sync"
 
 	"github.com/aifimmunology/go-interlocutor"
@@ -58,32 +60,73 @@ func (t *taskNode) String() string {
 	return fmt.Sprintf("%d (%s)", t.ID(), t.task.Id)
 }
 
+// tracker remembers what a save created, so a failed save can undo it. A nil
+// tracker records nothing.
+type tracker struct{ taskIDs, dataIDs []uuid.UUID }
+
+func (tr *tracker) task(id uuid.UUID) {
+	if tr != nil {
+		tr.taskIDs = append(tr.taskIDs, id)
+	}
+}
+
+func (tr *tracker) data(id uuid.UUID) {
+	if tr != nil {
+		tr.dataIDs = append(tr.dataIDs, id)
+	}
+}
+
+// rollback deletes everything recorded. Best effort: failures are logged.
+func (tr *tracker) rollback() {
+	if tr == nil {
+		return
+	}
+	ctx := context.Background()
+	for _, id := range tr.taskIDs {
+		if _, err := db().Tasks.Delete(ctx, id); err != nil {
+			log.Main.Error("rollback: could not delete task", log.D{"task": id, "error": err.Error()})
+		}
+	}
+	for _, id := range tr.dataIDs {
+		if _, err := db().Data.Delete(ctx, id); err != nil {
+			log.Main.Error("rollback: could not delete data", log.D{"data": id, "error": err.Error()})
+		}
+	}
+	*tr = tracker{}
+}
+
 func SaveData(d *model.Data) error {
 	if d == nil {
 		return fmt.Errorf("data was nil. Nothing to save")
 	}
-	_, e := saveDataInternal(d.Id, d)
+	_, e := saveDataTx(d.Id, d, nil)
 	return e
 }
 
 func saveDataInternal(id uuid.UUID, d *model.Data) (uuid.UUID, error) {
+	return saveDataTx(id, d, nil)
+}
+
+// saveDataTx creates the data record (or updates it, if id is set), recording
+// a creation in tr.
+func saveDataTx(id uuid.UUID, d *model.Data, tr *tracker) (uuid.UUID, error) {
 	if d == nil || d.D == nil {
 		return id, nil
 	}
 	ctx := context.Background()
 	if id != uuid.Nil {
-		if current, de := loadData(id); de != nil {
-			return uuid.Nil, fmt.Errorf("unable to load existing data %s, cannot save new data. %s",
+		current, de := loadData(id)
+		if de != nil {
+			return uuid.Nil, interlocutor.BadRequest("unable to load existing data %s, cannot save new data. %s",
 				id, de.Error())
-		} else {
-			//privilege newly set data over saved data, probably?
-			for k, v := range current.D {
-				if _, has := d.D[k]; !has {
-					d.D[k] = v
-				}
-			}
-			d.Id = id
 		}
+		//privilege newly set data over saved data, probably?
+		for k, v := range current.D {
+			if _, has := d.D[k]; !has {
+				d.D[k] = v
+			}
+		}
+		d.Id = id
 		_, e := db().Data.Update(ctx, id, store.PatchOf(d), nil)
 		return id, e
 	}
@@ -91,47 +134,71 @@ func saveDataInternal(id uuid.UUID, d *model.Data) (uuid.UUID, error) {
 	_ = d.ValidateCreate()
 	created, e := db().Data.Create(ctx, d)
 	if e != nil {
+		d.Id = uuid.Nil
 		return uuid.Nil, e
 	}
 	d.Id = created.Id
+	tr.data(d.Id)
 	return d.Id, nil
 }
 
-func SaveTask(t *model.Task) error {
-	creating := t.Id == uuid.Nil
+func SaveTask(t *model.Task) error { return saveTaskTx(t, nil, false) }
+
+// CreateTask creates a task even if its Id is already set (as it is when the
+// task came from the REST API), along with the data attached to it. Either
+// both are created or neither is.
+func CreateTask(t *model.Task) error { return saveTaskTx(t, nil, true) }
+
+func saveTaskTx(t *model.Task, tr *tracker, forceCreate bool) (err error) {
+	own := tr == nil
+	if own {
+		tr = &tracker{}
+	}
+	creating := forceCreate || t.Id == uuid.Nil
+	origData := t.OutputDataId
+	defer func() {
+		if err != nil {
+			if own {
+				tr.rollback()
+			}
+			t.OutputDataId = origData
+		}
+	}()
+	// a task that can't be run is rejected now, not when its workflow runs
+	runner, e := getTaskRunner(t)
+	if e != nil {
+		return interlocutor.BadRequest("%s", e.Error())
+	}
 	if creating {
 		//do we have a payload that saves?
 		if ps, is := t.Payload.(Saver); is {
 			if e := ps.Save(); e != nil {
-				return fmt.Errorf("could not save task payload, cannot save task. %s", e.Error())
+				return interlocutor.BadRequest("could not save task payload, cannot save task. %s", e.Error())
 			}
 			log.Main.Info("Saved task payload", log.D{"task": t.Key, "executor": t.Executor.String()})
 		}
 	}
 
 	//save any data that came in attached to the object
-	if id, e := saveDataInternal(t.OutputDataId, &model.Data{D: t.Data}); e != nil {
+	id, e := saveDataTx(t.OutputDataId, &model.Data{D: t.Data}, tr)
+	if e != nil {
 		return e
-	} else {
-		t.OutputDataId = id
 	}
+	t.OutputDataId = id
+	t.Data = nil
 
 	t.AuditInfo.Set(wkflEngine)
 	//set expected runtime if the client didn't set them
 	if t.ExpectedRunMinutes == 0 {
-		//If getting the runner fails, the task run is going to fail anyway
-		//So we should not save this task
-		runner, e := getTaskRunner(t)
-		if e != nil {
-			return e
-		}
 		//set a dummy task so we can get the expected runtime
 		runner.SetTask(&workflowTaskImpl{Task: t})
 		t.ExpectedRunMinutes = int(runner.ExpectedRuntime().Minutes())
 	}
 	ctx := context.Background()
 	if creating {
-		t.Id = uuid.New()
+		if t.Id == uuid.Nil {
+			t.Id = uuid.New()
+		}
 		if e := t.ValidateCreate(); e != nil {
 			t.Id = uuid.Nil
 			return e
@@ -142,9 +209,10 @@ func SaveTask(t *model.Task) error {
 			return e
 		}
 		t.Id = created.Id
+		tr.task(t.Id)
 		return nil
 	}
-	_, e := db().Tasks.Update(ctx, t.Id, store.PatchOf(t), nil)
+	_, e = db().Tasks.Update(ctx, t.Id, store.PatchOf(t), nil)
 	return e
 }
 
@@ -152,57 +220,113 @@ func SaveTask(t *model.Task) error {
 // for creating mock workflows in unit tests
 func SaveWorkflow(w *model.Workflow) error { return saveWorkflow(w, "") }
 
-// saveWorkflow saves a workflow. With a non-empty owner the save is fenced:
+// CreateWorkflow is how a workflow is submitted: it creates the workflow's
+// Tasks (in dependency order) and Data first, then the workflow itself with
+// their ids, then writes the workflow id back into each task. If anything
+// fails, everything it created is deleted again and the error is returned.
+// Unlike SaveWorkflow it creates even if w.Id is already set.
+func CreateWorkflow(w *model.Workflow) error { return saveWorkflowTx(w, "", true) }
+
+func saveWorkflow(w *model.Workflow, owner string) error {
+	return saveWorkflowTx(w, owner, w.Id == uuid.Nil)
+}
+
+// saveWorkflowTx saves a workflow. With a non-empty owner the save is fenced:
 // it only happens if owner still holds the workflow's lease, otherwise
 // ErrLeaseLost.
-func saveWorkflow(w *model.Workflow, owner string) error {
+func saveWorkflowTx(w *model.Workflow, owner string, create bool) (err error) {
+	tr := &tracker{}
+	origTaskIDs, origDataID, origTasks, origData := len(w.TaskIds), w.DataId, w.Tasks, w.Data
+	defer func() {
+		if err != nil {
+			createdTasks := slices.Clone(tr.taskIDs)
+			tr.rollback()
+			//leave w as we found it so the caller can fix it and try again
+			w.TaskIds, w.DataId, w.Tasks, w.Data = w.TaskIds[:origTaskIDs], origDataID, origTasks, origData
+			for i := range w.Tasks {
+				if slices.Contains(createdTasks, w.Tasks[i].Id) {
+					w.Tasks[i].Id = uuid.Nil
+				}
+			}
+		}
+	}()
+	if create {
+		if err := w.ValidateCreate(); err != nil {
+			return err
+		}
+	}
+	var newTasks []uuid.UUID
 	if len(w.Tasks) > 0 {
 		//make sure these tasks can be ordered before we save any of them
 		if e := orderTasks(w.Tasks); e != nil {
-			return e
+			return interlocutor.BadRequest("%s", e.Error())
 		}
 		for idx := range w.Tasks {
-			if e := SaveTask(&(w.Tasks[idx])); e != nil {
-				return e
-			} else if w.Tasks[idx].Id == uuid.Nil {
-				return fmt.Errorf("task for workflow %s was created, but had no task Id", w.Name)
-			} else {
-				log.Main.Info("Created new task for workflow",
-					log.D{"workflow": w.Name, "task": w.Tasks[idx].Id, "name": w.Tasks[idx].Key})
-				w.TaskIds = append(w.TaskIds, w.Tasks[idx].Id)
+			if e := saveTaskTx(&(w.Tasks[idx]), tr, false); e != nil {
+				return annotate(e, "task %q", w.Tasks[idx].Key)
 			}
+			log.Main.Info("Created new task for workflow",
+				log.D{"workflow": w.Name, "task": w.Tasks[idx].Id, "name": w.Tasks[idx].Key})
+			w.TaskIds = append(w.TaskIds, w.Tasks[idx].Id)
+			newTasks = append(newTasks, w.Tasks[idx].Id)
 		}
-		w.Tasks = nil
 	}
-	if id, e := saveDataInternal(w.DataId, &model.Data{Class: w.Class, D: w.Data}); e != nil {
+	id, e := saveDataTx(w.DataId, &model.Data{Class: w.Class, D: w.Data}, tr)
+	if e != nil {
 		return e
-	} else {
-		w.DataId = id
-		w.Data = nil
 	}
+	w.DataId = id
 	if w.Status == "" {
 		w.Status = model.StatusReady
 	}
 	w.AuditInfo.Set(wkflEngine)
 
 	ctx := context.Background()
-	if w.Id == uuid.Nil {
-		w.Id = uuid.New()
-		_ = w.ValidateCreate() // starts unclaimed
-		created, e := db().Workflows.Create(ctx, w)
+	toSave := *w
+	toSave.Tasks, toSave.Data = nil, nil
+	if create {
+		generated := w.Id == uuid.Nil
+		if generated {
+			w.Id = uuid.New()
+			toSave.Id = w.Id
+		}
+		created, e := db().Workflows.Create(ctx, &toSave)
 		if e != nil {
-			w.Id = uuid.Nil
+			if generated {
+				w.Id = uuid.Nil
+			}
 			return e
 		}
 		w.Id = created.Id
-		return nil
+		// the workflow exists: if what follows fails it must go too
+		defer func() {
+			if err != nil {
+				db().Workflows.Delete(ctx, w.Id)
+				if generated {
+					w.Id = uuid.Nil
+				}
+			}
+		}()
+	} else {
+		var cond interlocutor.Filter
+		if owner != "" {
+			cond = interlocutor.Filter{"claimedBy": owner}
+		}
+		if _, e := db().Workflows.Update(ctx, w.Id, store.PatchOf(&toSave), cond); e != nil {
+			return fenced(e)
+		}
 	}
-	var cond interlocutor.Filter
-	if owner != "" {
-		cond = interlocutor.Filter{"claimedBy": owner}
+	// tell each new task which workflow it belongs to
+	for _, tid := range newTasks {
+		if _, e := db().Tasks.Update(ctx, tid, interlocutor.Patch{"workflowId": w.Id}, nil); e != nil {
+			return fmt.Errorf("could not attach task %s to workflow %s: %w", tid, w.Id, e)
+		}
 	}
-	_, e := db().Workflows.Update(ctx, w.Id, store.PatchOf(w), cond)
-	return fenced(e)
+	for i := range w.Tasks {
+		w.Tasks[i].WorkflowId = w.Id
+	}
+	w.Tasks, w.Data = nil, nil
+	return nil
 }
 
 func getAvailableWorkflows(class string) ([]model.Workflow, error) {
@@ -313,10 +437,7 @@ func getTaskRunner(task *model.Task) (TaskRunner, error) {
 			return runner, nil
 		}
 	}
-	return nil, fmt.Errorf("executor %s for task %s (%v) has not been implemented",
-		task.Executor,
-		task.Key,
-		task)
+	return nil, fmt.Errorf("executor %q for task %q has not been implemented", task.Executor, task.Key)
 }
 
 func uuidFromTags(tags map[string]string, key string) (uuid.UUID, error) {
@@ -338,4 +459,15 @@ func graphNode2TaskRunTime(node graph.Node) int {
 	} else {
 		return tn.task.ExpectedRunMinutes
 	}
+}
+
+// annotate prefixes a client-facing error's message with context, keeping its
+// kind (so a 400 stays a 400); other errors are wrapped as usual.
+func annotate(err error, format string, args ...any) error {
+	ctx := fmt.Sprintf(format, args...)
+	var ie *interlocutor.Error
+	if errors.As(err, &ie) && ie.Kind != interlocutor.KindInternal {
+		return interlocutor.Wrap(err, ie.Kind, "%s: %s", ctx, ie.Message)
+	}
+	return fmt.Errorf("%s: %w", ctx, err)
 }

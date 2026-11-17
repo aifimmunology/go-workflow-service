@@ -27,7 +27,7 @@ type Task struct {
 	Tags               map[string]string `json:"tags" bson:"tags" yaml:"tags" gorm:"serializer:json"`
 	// Data is accepted when a workflow is submitted to the run engine and is
 	// stored separately as a Data record; it is never persisted on the task.
-	Data DataMap `json:"-" bson:"-" yaml:"data" gorm:"-"`
+	Data DataMap `json:"data,omitempty" bson:"-" yaml:"data" gorm:"-"`
 }
 
 type TaskLogs struct {
@@ -58,6 +58,8 @@ func (t *Task) ValidateCreate() error {
 	}
 	if t.Status == "" {
 		t.Status = StatusReady
+	} else if !t.Status.IsValid() {
+		return interlocutor.ValidationFailed("unknown task status %q", t.Status)
 	}
 	return nil
 }

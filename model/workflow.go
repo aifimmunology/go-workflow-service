@@ -3,9 +3,15 @@ package model
 import (
 	"time"
 
+	"github.com/aifimmunology/go-interlocutor"
 	"github.com/google/uuid"
 )
 
+// Submitting: POST a workflow with its Tasks (and, optionally, Data) inline and
+// the service creates them first, in dependency order, then the workflow with
+// the resulting ids; if anything fails nothing is left behind. The same goes
+// for a task submitted with Data. Both are omitted from responses.
+//
 // A workflow is stored separately from its tasks and data so that each can be
 // updated independently while the workflow runs. You may submit a workflow with
 // a list of Tasks and a Data map (the `-` fields below); they are not
@@ -23,8 +29,8 @@ type Workflow struct {
 	Status    Status            `json:"status" bson:"status" yaml:"status" gorm:"index"`
 	Messages  []WorkflowMessage `json:"messages" bson:"messages" yaml:"messages" gorm:"serializer:json"`
 	TaskIds   []uuid.UUID       `json:"taskIds" bson:"taskIds" yaml:"taskIds" gorm:"serializer:json"`
-	Data      DataMap           `json:"-" bson:"-" yaml:"data" gorm:"-"`
-	Tasks     []Task            `json:"-" bson:"-" yaml:"tasks" gorm:"-"`
+	Data      DataMap           `json:"data,omitempty" bson:"-" yaml:"data" gorm:"-"`
+	Tasks     []Task            `json:"tasks,omitempty" bson:"-" yaml:"tasks" gorm:"-"`
 
 	// Lease fields belong to the run engine: whichever monitor holds an
 	// unexpired lease is the only one allowed to run this workflow. They are
@@ -42,6 +48,14 @@ var Epoch = time.Unix(0, 0).UTC()
 // ValidateCreate is called by interlocutor on POST, and by the engine when it
 // creates a workflow. Workflows start unclaimed, whatever the client sent.
 func (w *Workflow) ValidateCreate() error {
+	switch w.Status {
+	case "":
+		w.Status = StatusReady
+	case StatusReady, StatusPaused:
+	default:
+		return interlocutor.ValidationFailed("a new workflow's status must be %q or %q, not %q",
+			StatusReady, StatusPaused, w.Status)
+	}
 	e := Epoch
 	w.ClaimedBy, w.LeaseUntil = "", &e
 	return nil

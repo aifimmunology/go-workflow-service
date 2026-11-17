@@ -45,11 +45,11 @@ func resource[T any](path string, s interlocutor.Store[T]) *interlocutor.Resourc
 func NewRouter(s *store.Stores) *interlocutor.Router {
 	run.Init(s)
 	rt := interlocutor.NewRouter(interlocutor.WithAPIInfo("go-workflow-service", "0.1.0"))
-	rt.Mount(resource[model.Workflow](WorkflowPath, s.Workflows).
+	rt.Mount(resource[model.Workflow](WorkflowPath, workflowStore{s.Workflows}).
 		Postprocess(hideInternals).
 		Handle("GET /{id}/full", workflowFull).
 		Handle("GET /{id}/events", workflowEvents))
-	rt.Mount(resource[model.Task](TaskPath, s.Tasks).
+	rt.Mount(resource[model.Task](TaskPath, taskStore{s.Tasks}).
 		Handle("GET /{id}/logs", taskLogs))
 	rt.Mount(resource[model.Data](DataPath, s.Data))
 	rt.HandleFunc("GET /ui/{$}", page("workflow.html", nil))
@@ -71,5 +71,6 @@ func page(name string, data any) http.HandlerFunc {
 // hideInternals removes engine-owned fields from every workflow the API returns.
 func hideInternals(_ *http.Request, w *model.Workflow) error {
 	w.ClaimedBy, w.LeaseUntil = "", nil
+	w.Tasks, w.Data = nil, nil
 	return nil
 }

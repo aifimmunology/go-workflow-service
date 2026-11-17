@@ -50,6 +50,26 @@ UI: `/ui/` and `/ui/flow/{id}`. Extra routes: `GET /workflow/{id}/full`, `GET /w
 
 See `yaml/http.yaml`. The engine is `run.SubmitWorkflowFromYaml`.
 
+## Submitting over REST
+
+`POST /workflow` takes the whole workflow, tasks inline (and optional `data`; a
+task may carry `data` too), exactly as in the YAML:
+
+```
+curl -XPOST localhost:4880/workflow -d '{"name":"demo","tasks":[
+  {"key":"b","executor":"HTTP","dependsOn":["a"],"payload":{"url":"https://example.com/b"}},
+  {"key":"a","executor":"HTTP","payload":{"url":"https://example.com/a"}}]}'
+```
+
+The service creates the data and the tasks first (in dependency order), then
+the workflow with their ids (`taskIds`, `outputDataId`), then writes the
+workflow id into each task, and defaults the status (`Ready`; `Paused` is the
+only other allowed at creation). If any step fails (unknown executor,
+dependency cycle, bad status, a store error) everything created so far is
+deleted again and the request fails with the reason. `POST /task` does the
+same for a task's `data`. Inline `tasks` and `data` are accepted on create
+only, and are never echoed back; use the task and data endpoints afterwards.
+
 ## Running more than one monitor
 
 Any number of service instances (or monitors in one process) can share a

@@ -1,0 +1,145 @@
+package api_test
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/aifimmunology/go-interlocutor"
+	"github.com/aifimmunology/go-workflow-service/api"
+	"github.com/aifimmunology/go-workflow-service/model"
+	"github.com/aifimmunology/go-workflow-service/store"
+)
+
+func count[T any](t *testing.T, s interlocutor.Store[T]) int {
+	t.Helper()
+	all, err := s.Find(context.Background(), interlocutor.Filter{}, interlocutor.Page{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(all)
+}
+
+func empty(t *testing.T, st *store.Stores) {
+	t.Helper()
+	if n := count(t, st.Workflows) + count(t, st.Tasks) + count(t, st.Data); n != 0 {
+		t.Fatalf("%d records left behind by a failed submission", n)
+	}
+}
+
+func TestSubmitWorkflowWithTasksAndData(t *testing.T) {
+	st := newStores(t)
+	h := api.NewRouter(st)
+	body := `{
+	  "name": "submitted", "class": "demo",
+	  "data": {"input": "x"},
+	  "tasks": [
+	    {"key": "second", "executor": "HTTP", "dependsOn": ["first"], "payload": {"url": "http://example.com/2"}},
+	    {"key": "first",  "executor": "HTTP", "payload": {"url": "http://example.com/1"},
+	     "data": {"seed": 1}}
+	  ]}`
+	w := do(t, h, "POST", "/workflow", "", body)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create: %d %s", w.Code, w.Body)
+	}
+	var wf model.Workflow
+	json.Unmarshal(w.Body.Bytes(), &wf)
+	if wf.Status != model.StatusReady {
+		t.Errorf("status not defaulted: %q", wf.Status)
+	}
+	if len(wf.TaskIds) != 2 || wf.DataId.String() == "00000000-0000-0000-0000-000000000000" {
+		t.Fatalf("ids not filled in: %+v", wf)
+	}
+	if len(wf.Tasks) != 0 || len(wf.Data) != 0 || strings.Contains(w.Body.String(), `"tasks"`) {
+		t.Errorf("inline tasks/data echoed back: %s", w.Body)
+	}
+	// created in dependency order, each pointing back at the workflow
+	first, _ := st.Tasks.Get(context.Background(), wf.TaskIds[0])
+	second, _ := st.Tasks.Get(context.Background(), wf.TaskIds[1])
+	if first.Key != "first" || second.Key != "second" {
+		t.Errorf("tasks not created in dependency order: %s, %s", first.Key, second.Key)
+	}
+	for _, task := range []*model.Task{first, second} {
+		if task.WorkflowId != wf.Id {
+			t.Errorf("task %s has workflowId %s, want %s", task.Key, task.WorkflowId, wf.Id)
+		}
+		if task.Status != model.StatusReady || task.ExpectedRunMinutes == 0 {
+			t.Errorf("task %s defaults not set: %s %d", task.Key, task.Status, task.ExpectedRunMinutes)
+		}
+	}
+	if first.OutputDataId.String() == "00000000-0000-0000-0000-000000000000" {
+		t.Error("task data was not created")
+	}
+	d, err := st.Data.Get(context.Background(), wf.DataId)
+	if err != nil || d.D["input"] != "x" || d.Class != "demo" {
+		t.Errorf("workflow data: %+v %v", d, err)
+	}
+}
+
+func TestSubmitFailuresLeaveNothingBehind(t *testing.T) {
+	cases := map[string]struct {
+		path, body string
+		want       int
+	}{
+		"unknown executor on second task": {"/workflow", `{"name":"w","data":{"a":1},"tasks":[
+			{"key":"ok","executor":"HTTP","data":{"b":2}},{"key":"bad","executor":"Nope"}]}`, 400},
+		"dependency cycle": {"/workflow", `{"name":"w","tasks":[
+			{"key":"a","executor":"HTTP","dependsOn":["b"]},{"key":"b","executor":"HTTP","dependsOn":["a"]}]}`, 400},
+		"unknown dependency": {"/workflow", `{"name":"w","tasks":[{"key":"a","executor":"HTTP","dependsOn":["zzz"]}]}`, 400},
+		"task without key":   {"/workflow", `{"name":"w","tasks":[{"executor":"HTTP"}]}`, 422},
+		"bad workflow status": {"/workflow", `{"name":"w","status":"Running","tasks":[
+			{"key":"a","executor":"HTTP","data":{"x":1}}]}`, 422},
+		"standalone task, unknown executor": {"/task", `{"key":"t","executor":"Nope","data":{"x":1}}`, 400},
+		"standalone task, bad status":       {"/task", `{"key":"t","executor":"HTTP","status":"Weird","data":{"x":1}}`, 422},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			st := newStores(t)
+			h := api.NewRouter(st)
+			w := do(t, h, "POST", tc.path, "", tc.body)
+			if w.Code != tc.want {
+				t.Fatalf("got %d, want %d: %s", w.Code, tc.want, w.Body)
+			}
+			empty(t, st)
+		})
+	}
+}
+
+func TestFailedWorkflowCreateRollsBackTasks(t *testing.T) {
+	st := newStores(t)
+	h := api.NewRouter(st)
+	id := "6d5c1c0e-0000-4000-8000-000000000001"
+	ok := `{"id":"` + id + `","name":"w","tasks":[{"key":"a","executor":"HTTP","data":{"x":1}}]}`
+	if w := do(t, h, "POST", "/workflow", "", ok); w.Code != 201 {
+		t.Fatalf("first create: %d %s", w.Code, w.Body)
+	}
+	before := count(t, st.Tasks) + count(t, st.Data)
+	// same workflow id again: the workflow insert fails after its task and data were created
+	dup := `{"id":"` + id + `","name":"w2","tasks":[{"key":"b","executor":"HTTP","data":{"y":2}}],"data":{"z":3}}`
+	if w := do(t, h, "POST", "/workflow", "", dup); w.Code < 400 {
+		t.Fatalf("duplicate id accepted: %d %s", w.Code, w.Body)
+	}
+	if after := count(t, st.Tasks) + count(t, st.Data); after != before {
+		t.Fatalf("failed create left %d orphan task/data records", after-before)
+	}
+}
+
+func TestInlineTasksOnlyOnCreate(t *testing.T) {
+	st := newStores(t)
+	h := api.NewRouter(st)
+	w := do(t, h, "POST", "/workflow", "", `{"id":"6d5c1c0e-0000-4000-8000-000000000002","name":"w"}`)
+	if w.Code != 201 {
+		t.Fatal(w.Body)
+	}
+	for _, body := range []string{`{"tasks":[{"key":"a","executor":"HTTP"}]}`, `{"data":{"a":1}}`} {
+		if w := do(t, h, "PUT", "/workflow/6d5c1c0e-0000-4000-8000-000000000002", "", body); w.Code != 400 {
+			t.Errorf("PUT %s: %d %s", body, w.Code, w.Body)
+		}
+	}
+	empty2 := count(t, st.Tasks) + count(t, st.Data)
+	if empty2 != 0 {
+		t.Errorf("PUT created %d records", empty2)
+	}
+}
