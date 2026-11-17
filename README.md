@@ -8,7 +8,7 @@ what can be retried, and records status, messages and outputs. Tasks can use
 * Runs on SQLite out of the box (single binary, no external services).
 * CRUD API built on [go-interlocutor](../go-interlocutor): filtering, sorting, paging, OpenAPI at `/openapi.json`.
 * Built-in executors: `HTTP`, `HTTPPoller` (poll until a JSONPath condition holds), `Workflow` (child workflow).
-* More executors register with `run.RegisterTaskRunner`; `contrib/argo` adds Argo Workflows.
+* More executors register with `run.RegisterTaskRunner`; `contrib/argo` adds Argo Workflows. It is off unless `WORKFLOW_ARGO_ENABLED=true`, and tasks can only launch an installed `WorkflowTemplate` by name (`templateName` + `parameters`); the namespace and service account are operator settings (`WORKFLOW_ARGO_NAMESPACE`, `WORKFLOW_ARGO_SERVICE_ACCOUNT`).
 * Other databases: any GORM dialect via `store.OpenGORM`; MongoDB via `contrib/mongo`.
 
 ## Run

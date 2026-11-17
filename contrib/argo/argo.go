@@ -1,28 +1,38 @@
 // Package argo adds an "Argo" task executor that runs each task as an Argo
-// Workflows workflow on a Kubernetes cluster.
+// Workflows workflow on the Kubernetes cluster the service runs in.
 //
-// Import it for its side effect, or call Register:
+// The executor is DISABLED by default. Nothing is registered and no task can
+// run unless the operator sets WORKFLOW_ARGO_ENABLED=true. This is deliberate:
+// anyone who can submit a task can start workflows with the service's cluster
+// credentials, so enable it only when the API is protected by real
+// authentication and authorization.
 //
-//	import _ "github.com/aifimmunology/go-workflow-service/contrib/argo"
-//
-// Task payload:
+// Tasks can only launch a WorkflowTemplate that already exists in the cluster;
+// they cannot supply a workflow manifest, a namespace or a service account.
 //
 //	executor: Argo
 //	payload:
-//	  workflow: { ...an Argo Workflow object... }   # or
-//	  file: path/to/workflow.yaml                    # relative to the service's working directory
-//	  parameters: {name: value}                      # becomes spec.arguments.parameters
-//	  serviceAccount: my-sa                          # optional
+//	  templateName: align-reads        # name of an installed WorkflowTemplate
+//	  parameters: {name: value}        # becomes spec.arguments.parameters
 //
-// Configuration: WORKFLOW_ARGO_NAMESPACE (default "default"); the cluster comes
-// from the in-cluster config or ~/.kube/config (KUBECONFIG honoured).
-// Argo workflows are deleted when the task ends unless WORKFLOW_DEBUG=true.
+// Configuration (operator only, never taken from a task):
+//
+//	WORKFLOW_ARGO_ENABLED          must be "true" to use the executor
+//	WORKFLOW_ARGO_NAMESPACE        namespace for workflows; defaults to the namespace the
+//	                               service's pod runs in, or "default" outside a cluster
+//	WORKFLOW_ARGO_SERVICE_ACCOUNT  service account the workflows run as; if unset, the
+//	                               namespace's default Argo service account applies
+//
+// The cluster comes from the in-cluster config or ~/.kube/config (KUBECONFIG
+// honoured). Argo workflows are deleted when the task ends unless
+// WORKFLOW_DEBUG=true.
 package argo
 
 import (
 	"context"
 	"fmt"
 	"os"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -34,7 +44,6 @@ import (
 	"github.com/argoproj/argo-workflows/v3/pkg/client/clientset/versioned"
 	typed "github.com/argoproj/argo-workflows/v3/pkg/client/clientset/versioned/typed/workflow/v1alpha1"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 )
@@ -47,58 +56,75 @@ const (
 	WorkflowTag = "argoWorkflowName"
 
 	defaultRuntime = 10 * time.Minute
+
+	namespaceFile = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
 )
 
 // PollInterval is how often a running Argo workflow is checked.
 var PollInterval = 5 * time.Second
 
-func init() { Register() }
+// templateName is a Kubernetes DNS-1123 subdomain.
+var templateName = regexp.MustCompile(`^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$`)
 
-// Register adds the Argo executor to the engine.
+// Enabled reports whether the operator has turned the Argo executor on.
+func Enabled() bool { return strings.EqualFold(os.Getenv("WORKFLOW_ARGO_ENABLED"), "true") }
+
+// The executor registers itself only when enabled, so a disabled service
+// rejects Argo tasks at creation time as having an unknown executor.
+func init() {
+	if Enabled() {
+		Register()
+	}
+}
+
+// Register adds the Argo executor to the engine. Runs still refuse to start
+// unless WORKFLOW_ARGO_ENABLED=true.
 func Register() { run.RegisterTaskRunner(Executor, &taskRunner{}) }
 
 // Payload is the Argo task payload.
 type Payload struct {
-	Workflow       map[string]any    `json:"workflow,omitempty" yaml:"workflow,omitempty"`
-	File           string            `json:"file,omitempty" yaml:"file,omitempty"`
-	Parameters     map[string]string `json:"parameters,omitempty" yaml:"parameters,omitempty"`
-	ServiceAccount string            `json:"serviceAccount,omitempty" yaml:"serviceAccount,omitempty"`
+	TemplateName string            `json:"templateName" yaml:"templateName"`
+	Parameters   map[string]string `json:"parameters,omitempty" yaml:"parameters,omitempty"`
 }
 
+// build makes the Workflow to submit. The namespace and service account are
+// the operator's, never the caller's.
 func (p *Payload) build() (*v1alpha1.Workflow, error) {
-	var wf v1alpha1.Workflow
-	switch {
-	case p.Workflow != nil:
-		if err := convert(p.Workflow, &wf); err != nil {
-			return nil, fmt.Errorf("invalid argo workflow in payload: %w", err)
-		}
-	case p.File != "":
-		b, err := os.ReadFile(p.File)
-		if err != nil {
-			return nil, err
-		}
-		if err := yaml.Unmarshal(b, &wf); err != nil {
-			return nil, fmt.Errorf("invalid argo workflow file %s: %w", p.File, err)
-		}
-	default:
-		return nil, fmt.Errorf("argo payload needs either workflow or file")
+	if p.TemplateName == "" {
+		return nil, fmt.Errorf("argo payload needs templateName")
 	}
-	if len(p.Parameters) > 0 {
-		names := make([]string, 0, len(p.Parameters))
-		for k := range p.Parameters {
-			names = append(names, k)
-		}
-		sort.Strings(names)
-		wf.Spec.Arguments.Parameters = nil
-		for _, k := range names {
-			wf.Spec.Arguments.Parameters = append(wf.Spec.Arguments.Parameters,
-				v1alpha1.Parameter{Name: k, Value: v1alpha1.AnyStringPtr(p.Parameters[k])})
+	if !templateName.MatchString(p.TemplateName) {
+		return nil, fmt.Errorf("argo templateName %q is not a valid Kubernetes name", p.TemplateName)
+	}
+	wf := &v1alpha1.Workflow{
+		ObjectMeta: meta.ObjectMeta{GenerateName: p.TemplateName + "-"},
+	}
+	wf.Spec.WorkflowTemplateRef = &v1alpha1.WorkflowTemplateRef{Name: p.TemplateName}
+	names := make([]string, 0, len(p.Parameters))
+	for k := range p.Parameters {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	for _, k := range names {
+		wf.Spec.Arguments.Parameters = append(wf.Spec.Arguments.Parameters,
+			v1alpha1.Parameter{Name: k, Value: v1alpha1.AnyStringPtr(p.Parameters[k])})
+	}
+	wf.Spec.ServiceAccountName = os.Getenv("WORKFLOW_ARGO_SERVICE_ACCOUNT")
+	return wf, nil
+}
+
+// namespace is where workflows are created: the operator's setting, else the
+// namespace this pod runs in, else "default".
+func namespace() string {
+	if ns := os.Getenv("WORKFLOW_ARGO_NAMESPACE"); ns != "" {
+		return ns
+	}
+	if b, err := os.ReadFile(namespaceFile); err == nil {
+		if ns := strings.TrimSpace(string(b)); ns != "" {
+			return ns
 		}
 	}
-	if p.ServiceAccount != "" {
-		wf.Spec.ServiceAccountName = p.ServiceAccount
-	}
-	return &wf, nil
+	return "default"
 }
 
 type taskRunner struct{ task run.WorkflowTask }
@@ -111,6 +137,9 @@ func (t *taskRunner) Monitor(w run.Workflow) error  { return t.run(w, true) }
 func (t *taskRunner) Run(w run.Workflow) error      { return t.run(w, false) }
 
 func (t *taskRunner) run(_ run.Workflow, resume bool) error {
+	if !Enabled() {
+		return fmt.Errorf("the Argo executor is disabled; the operator must set WORKFLOW_ARGO_ENABLED=true")
+	}
 	if t.task == nil {
 		return fmt.Errorf("task was not set, cannot run argo workflow")
 	}
@@ -217,9 +246,5 @@ func newClient() (typed.WorkflowInterface, error) {
 	if err != nil {
 		return nil, err
 	}
-	ns := os.Getenv("WORKFLOW_ARGO_NAMESPACE")
-	if ns == "" {
-		ns = "default"
-	}
-	return cs.ArgoprojV1alpha1().Workflows(ns), nil
+	return cs.ArgoprojV1alpha1().Workflows(namespace()), nil
 }
