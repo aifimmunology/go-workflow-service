@@ -13,6 +13,8 @@ github.com/aifimmunology/go-interlocutor v0.0.1 h1:khiZalneN08tApp16r0h74GpzUgGc
 github.com/aifimmunology/go-interlocutor v0.0.1/go.mod h1:yX3Khyz50t4gc4vXI8iY+U9ZMiJFkDNK+6qbCsBDMH8=
 github.com/aifimmunology/go-interlocutor/store/sqlstore v0.0.1 h1:qxKiMM1a5UWDnoQ3t6UwWDinvQOwrPygdljdmWo7VU4=
 github.com/aifimmunology/go-interlocutor/store/sqlstore v0.0.1/go.mod h1:xvloWE4YZ5of2vMNmAQmb+o6XFY/HsRbrEkFOmcxihA=
+github.com/aifimmunology/go-workflow-service v0.0.1 h1:jcfc02+es7vK/JVPkpsBcUUi3HGq9SsDFPznsYchsOU=
+github.com/aifimmunology/go-workflow-service v0.0.1/go.mod h1:86HPCEoeheufEpZURMno8o9CV9DIf3kGLXHP3CkHlnE=
 github.com/antihax/optional v1.0.0/go.mod h1:uupD/76wgC+ih3iEmQUL+0Ugr19nfwCT1kdvxnR2qWY=
 github.com/argoproj/argo-workflows/v3 v3.7.16 h1:fBFMXodVTLxnPqzoYsXjoCTEAOF/UbuGOPfB5/+3TE0=
 github.com/argoproj/argo-workflows/v3 v3.7.16/go.mod h1:al0Wl/zyMdI9TSXKFeRT8qRLnroPfhkXlQLEhBYLaAc=

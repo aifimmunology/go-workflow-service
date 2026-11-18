@@ -12,6 +12,8 @@ github.com/aifimmunology/go-interlocutor/store/mongostore v0.0.1 h1:GnJu1c3nJS6m
 github.com/aifimmunology/go-interlocutor/store/mongostore v0.0.1/go.mod h1:NgftmrGLTeqoJT4M5Br4j24ykzCbW7ztN1aL1wMaQZY=
 github.com/aifimmunology/go-interlocutor/store/sqlstore v0.0.1 h1:qxKiMM1a5UWDnoQ3t6UwWDinvQOwrPygdljdmWo7VU4=
 github.com/aifimmunology/go-interlocutor/store/sqlstore v0.0.1/go.mod h1:xvloWE4YZ5of2vMNmAQmb+o6XFY/HsRbrEkFOmcxihA=
+github.com/aifimmunology/go-workflow-service v0.0.1 h1:jcfc02+es7vK/JVPkpsBcUUi3HGq9SsDFPznsYchsOU=
+github.com/aifimmunology/go-workflow-service v0.0.1/go.mod h1:86HPCEoeheufEpZURMno8o9CV9DIf3kGLXHP3CkHlnE=
 github.com/creack/pty v1.1.9/go.mod h1:oKZEueFk5CKHvIhNR5MUki03XCEU+Q6VDXinZuGJ33E=
 github.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=
 github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
