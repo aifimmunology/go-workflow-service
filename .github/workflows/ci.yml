@@ -12,8 +12,25 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      # go-interlocutor is private for now: go fetches it directly (not via the
+      # public proxy or checksum database) and over SSH, below.
+      GOPRIVATE: github.com/aifimmunology
     steps:
       - uses: actions/checkout@v4
+
+      # Remove these two steps (and GOPRIVATE above) once go-interlocutor is
+      # public. The key is a read-only deploy key on aifimmunology/go-interlocutor,
+      # stored here as the GO_PRIVATE_SSH_KEY secret. Secrets are not given to
+      # pull requests from forks, so those runs fail at the first go command
+      # until the dependency is public.
+      - name: Load SSH key for private Go modules
+        uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.GO_PRIVATE_SSH_KEY }}
+      - name: Fetch aifimmunology modules over SSH
+        run: git config --global url."git@github.com:aifimmunology/".insteadOf "https://github.com/aifimmunology/"
+
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
