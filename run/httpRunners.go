@@ -180,6 +180,11 @@ func (h *httpPollerTaskRunner) Run(w Workflow) error {
 	warnedFails := false
 	warnedSuccesses := false
 	for {
+		if IsCanceled(w) {
+			log.Main.Info("HTTP Polling task stopped: its workflow was canceled",
+				log.D{"task": h.task.Key(), "workflow": w.GetId()})
+			return Permanent(fmt.Errorf("task %s stopped: its workflow was canceled", h.task.Key()))
+		}
 		select {
 		case <-ctx.Done():
 			log.Main.Info("HTTP Polling task timed out. Returning failure",

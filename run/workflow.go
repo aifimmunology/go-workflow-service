@@ -1,6 +1,7 @@
 package run
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/aifimmunology/go-interlocutor"
 	"github.com/aifimmunology/go-workflow-service/internal/conv"
 	"github.com/aifimmunology/go-workflow-service/internal/log"
 	model "github.com/aifimmunology/go-workflow-service/model"
@@ -55,10 +57,11 @@ type wkflImpl struct {
 	Tasks []WorkflowTask  `json:"tasks"`
 	Data  *model.Data     `json:"data"`
 
-	eng   *Engine     // where this workflow is stored
-	mon   *Monitor    // the monitor running this workflow, if any
-	owner string      // set when we hold the workflow's lease: writes are fenced on it
-	lost  atomic.Bool // set when we discover we no longer hold the lease
+	eng     *Engine     // where this workflow is stored
+	mon     *Monitor    // the monitor running this workflow, if any
+	owner   string      // set when we hold the workflow's lease: writes are fenced on it
+	lost    atomic.Bool // set when we discover we no longer hold the lease
+	started bool        // this run has moved the workflow to Running
 
 	// Every task of a workflow runs in its own goroutine and they all share
 	// this object, so all access to Wkfl, Tasks and Data goes through mu.
@@ -328,12 +331,50 @@ func (w *wkflImpl) SetOutput(d model.DataMap) {
 	w.saveLocked()
 }
 
+// SetStatus changes the workflow's status. While a monitor is running the
+// workflow (it holds the lease) the change is a single conditional update: it
+// is made only if the workflow is still ours and has not been stopped by
+// request (Paused or Canceled), so pausing or canceling a running workflow
+// can never be overwritten by the monitor, and the monitor never overwrites it
+// by saving a stale copy. (A sub-workflow, which starts Paused, may move from
+// Paused to Running once, when its parent starts it.) If the change is refused
+// the workflow keeps the status it was given.
 func (w *wkflImpl) SetStatus(s model.Status) {
 	w.mu.Lock()
+	defer w.mu.Unlock()
 	w.reloadLocked()
-	w.Wkfl.Status = s
-	w.saveLocked()
-	w.mu.Unlock()
+	if w.owner == "" {
+		// not run under a lease: a plain save
+		w.Wkfl.Status = s
+		w.saveLocked()
+		return
+	}
+	from := []any{string(model.StatusReady), string(model.StatusRunning)}
+	if s == model.StatusRunning && !w.started && isChild(w.Wkfl) {
+		from = append(from, string(model.StatusPaused))
+	}
+	_, err := w.eng.stores.Workflows.Update(context.Background(), w.Wkfl.Id,
+		interlocutor.Patch{"status": s},
+		interlocutor.Filter{"claimedBy": w.owner, "status": map[string]any{"$in": from}})
+	switch {
+	case err == nil:
+		if s == model.StatusRunning {
+			w.started = true
+		}
+	case interlocutor.KindOf(err) == interlocutor.KindPreconditionFailed:
+		// either someone else holds the workflow now, or it was paused or
+		// canceled: find out which
+		if cur, e := w.eng.loadWorkflow(w.Wkfl.Id); e == nil && cur.ClaimedBy != w.owner {
+			w.lost.Store(true)
+		} else {
+			log.Main.Info("Workflow was stopped by request; its status was not changed",
+				log.D{"workflow": w.Wkfl.Name, "wanted": s})
+		}
+	default:
+		log.Main.Error("Failed to save workflow status.",
+			log.D{"error": err.Error(), "workflow": w.Wkfl.Name})
+	}
+	w.reloadLocked()
 }
 
 func (w *wkflImpl) SetTag(key, val string) {

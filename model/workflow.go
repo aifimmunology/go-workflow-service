@@ -9,15 +9,15 @@ import (
 
 // Submitting: POST a workflow with its Tasks (and, optionally, Data) inline and
 // the service creates them first, in dependency order, then the workflow with
-// the resulting ids; if anything fails nothing is left behind. The same goes
-// for a task submitted with Data. Both are omitted from responses.
+// the resulting ids; if anything fails nothing is left behind. A task may carry
+// Data too. Both are omitted from responses.
 //
 // A workflow is stored separately from its tasks and data so that each can be
-// updated independently while the workflow runs. You may submit a workflow with
-// a list of Tasks and a Data map (the `-` fields below); they are not
-// persisted on the workflow. The run engine creates the Task and Data records
-// and fills in TaskIds and DataId. If you use the CRUD API directly, create
-// those records yourself first.
+// updated independently while the workflow runs. A submitted workflow's Tasks
+// and Data (the `-` fields below) are not persisted on the workflow: the run
+// engine creates new Task and Data records and fills in TaskIds and DataId.
+// Whatever ids a submission carries are ignored: a new workflow only ever gets
+// new records.
 type Workflow struct {
 	Id        uuid.UUID         `json:"id" bson:"_id" yaml:"id" gorm:"primaryKey;type:text" interlocutor:"id"`
 	DataId    uuid.UUID         `json:"outputDataId" bson:"outputDataId" yaml:"outputDataId" gorm:"type:text"`

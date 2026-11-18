@@ -48,24 +48,33 @@ type ChildWorkflowPayload struct {
 // maxChildDepth bounds how deeply inline workflows may nest.
 const maxChildDepth = 8
 
-// createInlineChild turns an inline child definition in a Workflow task's
-// payload (a map, as it arrives from JSON or YAML) into a created child
-// workflow, and rewrites the payload to reference it. Anything else is left
-// alone. What it creates is recorded in tr.
+// createInlineChild turns the inline sub-workflow definition in a Workflow
+// task's payload into a created child workflow, and rewrites the payload to
+// reference it. The definition is the only way to name a sub-workflow: a task
+// cannot point at a workflow that already exists, because that workflow would
+// then be run, paused, canceled, reset and resumed by whoever wrote the task.
+// Other tasks are left alone. What it creates is recorded in tr.
 func (eng *Engine) createInlineChild(t *model.Task, tr *tracker) error {
 	if t.Executor != model.WorkflowExecutor {
 		return nil
 	}
-	m, ok := t.Payload.(map[string]any)
-	if !ok {
-		return nil
+	var m map[string]any
+	if t.Payload != nil {
+		// a payload arrives as a map from JSON or YAML, or as a struct from Go
+		b, err := json.Marshal(t.Payload)
+		if err == nil {
+			err = json.Unmarshal(b, &m)
+		}
+		if err != nil {
+			return interlocutor.BadRequest("the payload of a Workflow task must be an object")
+		}
 	}
 	raw, inline := m["workflow"]
-	if !inline {
-		return nil
+	if !inline || raw == nil {
+		return interlocutor.BadRequest("a Workflow task must define its sub-workflow inline, under payload.workflow")
 	}
-	if id, has := m["workflowId"]; has && id != nil && id != "" {
-		return interlocutor.BadRequest("a Workflow task takes workflowId or an inline workflow, not both")
+	if id, has := m["workflowId"]; has && id != nil && id != "" && id != uuid.Nil.String() {
+		return interlocutor.BadRequest("a Workflow task defines its sub-workflow inline; it cannot refer to one by workflowId")
 	}
 	if tr.depth >= maxChildDepth {
 		return interlocutor.BadRequest("inline workflows are nested more than %d deep", maxChildDepth)
@@ -85,7 +94,7 @@ func (eng *Engine) createInlineChild(t *model.Task, tr *tracker) error {
 	}
 	// a workflow of its own that nothing but its parent will run
 	child.Id = uuid.Nil
-	child.Class = fmt.Sprintf("child-workflow-%s", uuid.New())
+	child.Class = childClassPrefix + uuid.NewString()
 	child.Status = model.StatusPaused
 	tr.depth++
 	defer func() { tr.depth-- }()

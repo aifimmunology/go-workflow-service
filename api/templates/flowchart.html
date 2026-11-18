@@ -709,18 +709,12 @@
 
       // Cancel workflow function
       async function cancelWorkflow() {
-        if (!confirm('Are you sure you want to cancel this workflow? This action cannot be undone.')) {
+        if (!confirm('Are you sure you want to cancel this workflow? Tasks that are running and can be interrupted will be stopped. You can resume it later.')) {
           return;
         }
         
         try {
-          const response = await fetch(`/workflow/${workflowId}`, {
-            method: 'PUT',
-            headers: {
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({ status: 'Canceled' })
-          });
+          const response = await fetch(`/workflow/${workflowId}/cancel`, { method: 'POST' });
           
           if (response.ok) {
             alert('Workflow cancellation requested successfully.');

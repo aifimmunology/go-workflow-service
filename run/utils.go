@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"time"
 
 	"github.com/aifimmunology/go-interlocutor"
 	"github.com/aifimmunology/go-workflow-service/internal/log"
@@ -133,11 +134,6 @@ func (eng *Engine) saveDataTx(id uuid.UUID, d *model.Data, tr *tracker) (uuid.UU
 
 func (eng *Engine) SaveTask(t *model.Task) error { return eng.saveTaskTx(t, nil, false) }
 
-// CreateTask creates a task even if its Id is already set (as it is when the
-// task came from the REST API), along with the data attached to it. Either
-// both are created or neither is.
-func (eng *Engine) CreateTask(t *model.Task) error { return eng.saveTaskTx(t, nil, true) }
-
 func (eng *Engine) saveTaskTx(t *model.Task, tr *tracker, forceCreate bool) (err error) {
 	own := tr == nil
 	if own {
@@ -232,6 +228,18 @@ func (eng *Engine) saveWorkflowIn(w *model.Workflow, owner string, create bool, 
 	if own {
 		tr = &tracker{eng: eng}
 	}
+	if create {
+		// A new workflow gets new records. Nothing in what a client sends can
+		// point at tasks or data that already exist (their ids, a task list, a
+		// data id): they would be adopted or overwritten, and tasks and data
+		// can be changed only by the engine.
+		w.TaskIds, w.DataId = nil, uuid.Nil
+		for i := range w.Tasks {
+			t := &w.Tasks[i]
+			t.Id, t.OutputDataId, t.WorkflowId = uuid.Nil, uuid.Nil, uuid.Nil
+			t.Messages, t.StartTime, t.EndTime = nil, time.Time{}, time.Time{}
+		}
+	}
 	origTaskIDs, origDataID, origTasks, origData := len(w.TaskIds), w.DataId, w.Tasks, w.Data
 	defer func() {
 		if err != nil {
@@ -308,7 +316,13 @@ func (eng *Engine) saveWorkflowIn(w *model.Workflow, owner string, create bool, 
 		if owner != "" {
 			cond = interlocutor.Filter{"claimedBy": owner}
 		}
-		if _, e := eng.stores.Workflows.Update(ctx, w.Id, store.PatchOf(&toSave), cond); e != nil {
+		patch := store.PatchOf(&toSave)
+		if owner != "" {
+			// a monitor changes status only through SetStatus, which will not
+			// override a pause or cancel; saving its copy must not either
+			delete(patch, "status")
+		}
+		if _, e := eng.stores.Workflows.Update(ctx, w.Id, patch, cond); e != nil {
 			return fenced(e)
 		}
 	}

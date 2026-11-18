@@ -67,10 +67,13 @@ func (t *Task) ValidateCreate() error {
 		}
 	}
 	t.Attempt = 0
-	if t.Status == "" {
+	switch {
+	case t.Status == "":
 		t.Status = StatusReady
-	} else if !t.Status.IsValid() {
+	case !t.Status.IsValid():
 		return interlocutor.ValidationFailed("unknown task status %q", t.Status)
+	case t.Status != StatusReady:
+		return interlocutor.ValidationFailed("a new task's status must be %q, not %q", StatusReady, t.Status)
 	}
 	return nil
 }

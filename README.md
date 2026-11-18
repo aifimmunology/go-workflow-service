@@ -6,7 +6,7 @@ what can be retried, and records status, messages and outputs. Tasks can use
 `${...}` templates to consume the outputs of upstream tasks.
 
 * Runs on SQLite out of the box (single binary, no external services).
-* CRUD API built on [go-interlocutor](../go-interlocutor): filtering, sorting, paging, OpenAPI at `/openapi.json`.
+* A small REST API built on [go-interlocutor](../go-interlocutor): create and read workflows, read tasks and data (filtering, sorting, paging, OpenAPI at `/openapi.json`), and pause, cancel, resume or reset a workflow. Nothing else can change a record (see [The API](#the-api)).
 * Built-in executors: `HTTP`, `HTTPPoller` (poll until a JSONPath condition holds), `Workflow` (child workflow).
 * More executors register with `run.RegisterTaskRunner`; `contrib/argo` adds Argo Workflows. It is off unless `WORKFLOW_ARGO_ENABLED=true`, and tasks can only launch an installed `WorkflowTemplate` by name (`templateName` + `parameters`); the namespace and service account are operator settings (`WORKFLOW_ARGO_NAMESPACE`, `WORKFLOW_ARGO_SERVICE_ACCOUNT`).
 * Other databases: any GORM dialect via `store.OpenGORM`; MongoDB via `contrib/mongo`.
@@ -133,7 +133,7 @@ shape as a top-level workflow:
         - {key: align, executor: HTTP, dependsOn: [qc], payload: {url: "https://align.example.com/${sample}"}}
 ```
 
-or point at one that already exists with `payload: {workflowId: <uuid>}`. An inline sub-workflow is
+A Workflow task must define its sub-workflow inline: it cannot point at a workflow that already exists. An inline sub-workflow is
 created together with its parent (as a `Paused` workflow of its own, in a class no monitor serves) and
 the parent runs it when the task's turn comes. If any of it is invalid, the whole submission fails and
 nothing is created. Sub-workflows may nest up to 8 deep. They are fixed at submit time: how many there
@@ -172,9 +172,40 @@ curl -XPOST localhost:4880/workflow -d '{"name":"demo","tasks":[
   {"key":"a","executor":"HTTP","payload":{"url":"https://example.com/a"}}]}'
 ```
 
-Inline sub-workflows work there too. `POST /task` does the same for a task's `data`. Inline `tasks` and
-`data` are accepted on create only, and are never echoed back; use the task and data endpoints
-afterwards. The status defaults to `Ready`; `Paused` is the only other one allowed at creation.
+Inline sub-workflows work there too. Inline `tasks` and `data` are accepted on create only, and are never
+echoed back; read them from the task and data endpoints, or `GET /workflow/{id}/full`. The status defaults to
+`Ready`; `Paused` is the only other one allowed at creation, and a new task is always `Ready`. A submission always
+creates new records: ids it carries for the workflow's tasks or data are ignored, so it cannot adopt or overwrite
+records that exist.
+
+## The API
+
+The engine is the only thing that changes tasks, data and workflow state, so the API is small:
+
+| | Workflows | Tasks | Data |
+|---|---|---|---|
+| Create | `POST /workflow`, `POST /workflow/submit` (YAML) | not served | not served |
+| Read | `GET /workflow`, `GET /workflow/{id}`, `POST /workflow/filter` | `GET /task`, `GET /task/{id}`, `POST /task/filter` | `GET /data`, `GET /data/{id}`, `POST /data/filter` |
+| Update, delete | not served | not served | not served |
+
+Anything not served (a `PUT` or `DELETE`, or a `POST /task`) is answered `405 Method Not Allowed`. Tasks and
+data come into being only as part of a workflow you create. Extra reads: `GET /workflow/{id}/full` (with its
+tasks and data), `GET /workflow/{id}/events` (SSE), `GET /task/{id}/logs`; the UI is at `/ui/`.
+
+A workflow is changed only through four requests, each answering with the workflow:
+
+| Request | Allowed when | Effect |
+|---|---|---|
+| `POST /workflow/{id}/pause` | `Ready`, `Running` | no more tasks start; tasks already running finish |
+| `POST /workflow/{id}/cancel` | `Ready`, `Running`, `Paused` | no more tasks start, and tasks that can be interrupted are (pollers, Argo) |
+| `POST /workflow/{id}/resume` | `Paused`, `Canceled`, `Failed` | failed, skipped and canceled tasks go back to `Ready`, succeeded tasks keep their results, the workflow runs again |
+| `POST /workflow/{id}/reset` | any | every task goes back to `Ready` and the workflow runs from the beginning |
+
+Pause and cancel take effect on a running workflow at once, without waiting for it, and the monitor cannot
+overwrite them. A workflow in a state a request does not allow answers `409`, an unknown one `404`. Sub-workflows
+are controlled only through the workflow that contains them: the request applies to the whole tree, and a
+request naming a sub-workflow directly answers `409`. A task already running when you pause or cancel is not
+killed unless its executor can be interrupted, so tasks should be idempotent.
 
 ## Retries, resume and reset
 
@@ -186,8 +217,8 @@ afterwards. The status defaults to `Ready`; `Paused` is the only other one allow
   retry: {maxAttempts: 4, backoffSeconds: 5, factor: 2, maxBackoffSeconds: 120}
 ```
 
-`maxAttempts` counts every try, the first included; `1` means no retries. **HTTP and HTTPPoller
-tasks, and Argo tasks, do not retry unless you ask**: HTTP makes one request (add `retries: N` to
+`maxAttempts` counts every try, the first included; `1` means no retries. **HTTP
+tasks and Argo tasks do not retry unless you ask**: HTTP makes one request (add `retries: N` to
 the payload to repeat a failed request N times with backoff inside the one attempt, or a `retry`
 policy on the task to repeat the whole task), and Argo retries inside the cluster (a template's
 `retryStrategy`). A task that sets no policy gets its runner's default, which is a single attempt
@@ -195,17 +226,10 @@ for the runners shipped here. A runner can mark an error permanent (`run.Permane
 same input would fail again: a bad payload, an unknown template, a 4xx. Those are never retried.
 `attempt` on the task shows the tries so far.
 
-**The engine never re-runs a workflow by itself.** When a task is out of attempts the workflow
-fails. Two explicit operations restart one:
-
-| Request | Effect |
-|---|---|
-| `POST /workflow/{id}/resume` | for a `Failed` or `Canceled` workflow: failed and skipped tasks go back to `Ready` (attempts cleared), succeeded tasks keep their results, the workflow goes back to `Ready` and runs again |
-| `POST /workflow/{id}/reset` | every task and the workflow go back to `Ready` and run from the beginning. Data written by the earlier run is left in place |
-
-Both answer `409` if a monitor currently holds the workflow (try again when it has stopped), and
-`404` for an unknown workflow. Tasks may run more than once across a resume or reset, so make
-them idempotent where you can.
+**The engine never re-runs a workflow by itself.** When a task is out of attempts the workflow fails;
+`resume` and `reset` (see [The API](#the-api)) restart one on request. Resume brings back the sub-workflows of
+every task that will run again as well. Both answer `409` if a monitor currently holds the workflow (try again
+when it has stopped). Tasks may run more than once across a resume or reset, so make them idempotent where you can.
 
 ## Argo Workflows (optional)
 
@@ -262,6 +286,8 @@ To write templates (steps, DAGs, artifacts, retries, resources) see Argo's docs 
 | `WORKFLOW_ARGO_NAMESPACE` | namespace for workflows; default: the service pod's namespace, else `default` |
 | `WORKFLOW_ARGO_SERVICE_ACCOUNT` | service account the workflows run as; default: the namespace's default |
 | `WORKFLOW_DEBUG=true` | keep Argo workflows after the task ends, for `kubectl get workflow -o yaml` |
+
+Canceling the workflow stops a running Argo task: the Argo workflow is deleted.
 
 If a task fails with `template reference X.Y not found`, template `X` exists but has no
 template named `Y`: check `spec.entrypoint` against `spec.templates[*].name`.

@@ -141,7 +141,7 @@ func (t *taskRunner) SetTask(task run.WorkflowTask) { t.task = task }
 func (t *taskRunner) Monitor(w run.Workflow) error  { return t.run(w, true) }
 func (t *taskRunner) Run(w run.Workflow) error      { return t.run(w, false) }
 
-func (t *taskRunner) run(_ run.Workflow, resume bool) error {
+func (t *taskRunner) run(w run.Workflow, resume bool) error {
 	if !Enabled() {
 		return fmt.Errorf("the Argo executor is disabled; the operator must set WORKFLOW_ARGO_ENABLED=true")
 	}
@@ -187,6 +187,11 @@ func (t *taskRunner) run(_ run.Workflow, resume bool) error {
 				return nil
 			}
 			return fmt.Errorf("argo workflow %s ended in phase %s: %s", name, wf.Status.Phase, wf.Status.Message)
+		}
+		if run.IsCanceled(w) {
+			// stop the cluster's work too (even with WORKFLOW_DEBUG: this is not a finished run)
+			client.Delete(context.Background(), name, meta.DeleteOptions{})
+			return run.Permanent(fmt.Errorf("argo workflow %s stopped: the workflow was canceled", name))
 		}
 		select {
 		case <-ctx.Done():

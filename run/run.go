@@ -193,6 +193,22 @@ func (m *Monitor) Run(ctx context.Context) {
 	}
 }
 
+// stoppedByRequest reports whether the workflow has been paused or canceled
+// (by the API) since it started.
+func stoppedByRequest(w Workflow) bool {
+	w.Reload()
+	s := w.GetStatus()
+	return s == model.StatusPaused || s == model.StatusCanceled
+}
+
+// IsCanceled reports whether the workflow has been canceled. A task runner
+// that waits for a long time (a poller, a job in a cluster) should check it
+// while it waits and give up when it is true.
+func IsCanceled(w Workflow) bool {
+	w.Reload()
+	return w.GetStatus() == model.StatusCanceled
+}
+
 // shutdown abandons the workflows this monitor is running and releases their
 // leases.
 func (m *Monitor) shutdown() {
@@ -570,6 +586,11 @@ func (m *Monitor) runWorkflow(workflow Workflow) {
 			"status": workflow.GetStatus(),
 			"name":   workflow.WorkflowName()})
 	startWorkflow(workflow)
+	if stoppedByRequest(workflow) {
+		log.Main.Info("Workflow was paused or canceled before it started; not running it",
+			log.D{"workflow": workflow.GetId(), "status": workflow.GetStatus()})
+		return
+	}
 	tasks, te := workflow.WorkflowTasks()
 	if te != nil {
 		//a workflow with bad tasks will never succeed
@@ -698,6 +719,13 @@ func (m *Monitor) runWorkflow(workflow Workflow) {
 			"workflow": workflow.WorkflowName(),
 			"id":       workflow.GetId()})
 
+	//a workflow that was paused or canceled keeps that status: the tasks that
+	//never ran were skipped because of it, not because anything failed
+	if stoppedByRequest(workflow) {
+		log.Main.Info("Workflow stopped by request",
+			log.D{"workflow": workflow.WorkflowName(), "id": workflow.GetId(), "status": workflow.GetStatus()})
+		return
+	}
 	//final status of workflow is success if everything succeeded, failure if
 	//anything failed. The engine never re-runs a workflow by itself: use
 	//resume or reset (restart.go).
@@ -738,7 +766,7 @@ func (m *Monitor) workflowFinishedMonitor() {
 
 			// a workflow we lost (or abandoned at shutdown) did not finish here:
 			// whoever has it now will report how it ends
-			if l, ok := wf.(interface{ Lost() bool }); !ok || !l.Lost() {
+			if l, ok := wf.(interface{ Lost() bool }); (!ok || !l.Lost()) && wf.Finished() {
 				m.eng.notifyWorkflowComplete(wf)
 			}
 			m.deleteCache(wf.GetId())

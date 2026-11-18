@@ -185,9 +185,10 @@ func (a *api) workflowSubmit(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(out)
 }
 
-// workflowRestart returns the handler for POST /workflow/{id}/resume and
-// /reset.
-func (a *api) workflowRestart(op func(uuid.UUID) (*model.Workflow, error)) http.HandlerFunc {
+// workflowControl returns the handler for POST /workflow/{id}/pause, /cancel,
+// /resume and /reset: each runs one engine operation and answers with the
+// workflow as it is afterwards.
+func (a *api) workflowControl(op func(uuid.UUID) (*model.Workflow, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id, err := pathID(r)
 		if err != nil {

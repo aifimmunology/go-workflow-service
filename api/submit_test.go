@@ -92,8 +92,7 @@ func TestSubmitFailuresLeaveNothingBehind(t *testing.T) {
 		"task without key":   {"/workflow", `{"name":"w","tasks":[{"executor":"HTTP"}]}`, 422},
 		"bad workflow status": {"/workflow", `{"name":"w","status":"Running","tasks":[
 			{"key":"a","executor":"HTTP","data":{"x":1}}]}`, 422},
-		"standalone task, unknown executor": {"/task", `{"key":"t","executor":"Nope","data":{"x":1}}`, 400},
-		"standalone task, bad status":       {"/task", `{"key":"t","executor":"HTTP","status":"Weird","data":{"x":1}}`, 422},
+		"task with a bad status": {"/workflow", `{"name":"w","tasks":[{"key":"t","executor":"HTTP","status":"Weird","data":{"x":1}}]}`, 422},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -124,24 +123,6 @@ func TestFailedWorkflowCreateRollsBackTasks(t *testing.T) {
 	}
 	if after := count(t, st.Tasks) + count(t, st.Data); after != before {
 		t.Fatalf("failed create left %d orphan task/data records", after-before)
-	}
-}
-
-func TestInlineTasksOnlyOnCreate(t *testing.T) {
-	st := newStores(t)
-	h := api.NewRouter(run.NewEngine(st))
-	w := do(t, h, "POST", "/workflow", "", `{"id":"6d5c1c0e-0000-4000-8000-000000000002","name":"w"}`)
-	if w.Code != 201 {
-		t.Fatal(w.Body)
-	}
-	for _, body := range []string{`{"tasks":[{"key":"a","executor":"HTTP"}]}`, `{"data":{"a":1}}`} {
-		if w := do(t, h, "PUT", "/workflow/6d5c1c0e-0000-4000-8000-000000000002", "", body); w.Code != 400 {
-			t.Errorf("PUT %s: %d %s", body, w.Code, w.Body)
-		}
-	}
-	empty2 := count(t, st.Tasks) + count(t, st.Data)
-	if empty2 != 0 {
-		t.Errorf("PUT created %d records", empty2)
 	}
 }
 
@@ -273,4 +254,76 @@ func TestSubmitYAMLDryRun(t *testing.T) {
 		t.Errorf("dry run of an invalid definition: %d %s", bad.Code, bad.Body)
 	}
 	empty(t, st)
+}
+
+func TestPauseAndCancelEndpoints(t *testing.T) {
+	st := newStores(t)
+	h := api.NewRouter(run.NewEngine(st))
+	w := do(t, h, "POST", "/workflow/submit?var.sample=s1", "", sampleYAML)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("submit: %d %s", w.Code, w.Body)
+	}
+	var wf model.Workflow
+	json.Unmarshal(w.Body.Bytes(), &wf)
+	post := func(path string) (int, map[string]any) {
+		t.Helper()
+		w := do(t, h, "POST", path, "", "")
+		var out map[string]any
+		json.Unmarshal(w.Body.Bytes(), &out)
+		if strings.Contains(w.Body.String(), "claimedBy") {
+			t.Errorf("lease fields leaked from %s: %s", path, w.Body)
+		}
+		return w.Code, out
+	}
+	base := "/workflow/" + wf.Id.String()
+
+	if code, out := post(base + "/pause"); code != 200 || out["status"] != "Paused" {
+		t.Fatalf("pause: %d %v", code, out)
+	}
+	if code, _ := post(base + "/pause"); code != http.StatusConflict {
+		t.Errorf("pausing a paused workflow: %d", code)
+	}
+	if code, out := post(base + "/resume"); code != 200 || out["status"] != "Ready" {
+		t.Fatalf("resume of a paused workflow: %d %v", code, out)
+	}
+	if code, out := post(base + "/cancel"); code != 200 || out["status"] != "Canceled" {
+		t.Fatalf("cancel: %d %v", code, out)
+	}
+	if code, _ := post(base + "/cancel"); code != http.StatusConflict {
+		t.Errorf("canceling a canceled workflow: %d", code)
+	}
+	if code, _ := post(base + "/pause"); code != http.StatusConflict {
+		t.Errorf("pausing a canceled workflow: %d", code)
+	}
+	if code, out := post(base + "/resume"); code != 200 || out["status"] != "Ready" {
+		t.Errorf("resume of a canceled workflow: %d %v", code, out)
+	}
+	for _, op := range []string{"pause", "cancel", "resume", "reset"} {
+		if code, _ := post("/workflow/00000000-0000-0000-0000-000000000001/" + op); code != http.StatusNotFound {
+			t.Errorf("%s of an unknown workflow: %d", op, code)
+		}
+		if code, _ := post("/workflow/nope/" + op); code != http.StatusBadRequest {
+			t.Errorf("%s with a bad id: %d", op, code)
+		}
+	}
+
+	// the sample has an inline sub-workflow: it takes no orders of its own
+	all, _ := st.Workflows.Find(context.Background(), interlocutor.Filter{}, interlocutor.Page{})
+	var child *model.Workflow
+	for i := range all {
+		if strings.HasPrefix(all[i].Class, "child-workflow-") {
+			child = &all[i]
+		}
+	}
+	if child == nil {
+		t.Fatal("no sub-workflow was created")
+	}
+	for _, op := range []string{"pause", "cancel", "resume", "reset"} {
+		if code, _ := post("/workflow/" + child.Id.String() + "/" + op); code != http.StatusConflict {
+			t.Errorf("%s of a sub-workflow: %d, want 409", op, code)
+		}
+	}
+	if got, _ := st.Workflows.Get(context.Background(), child.Id); got.Status != model.StatusPaused {
+		t.Errorf("a refused request changed the sub-workflow: %s", got.Status)
+	}
 }

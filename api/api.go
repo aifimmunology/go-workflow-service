@@ -39,22 +39,33 @@ func resource[T any](path string, s interlocutor.Store[T]) *interlocutor.Resourc
 // api holds what the handlers share.
 type api struct{ eng *run.Engine }
 
-// NewRouter returns the CRUD router plus the diagram UI, serving the engine's
-// stores and using the engine to create, read and restart workflows.
+// NewRouter returns the router plus the diagram UI, serving the engine's stores
+// and using the engine to create, read and control workflows.
+//
+// The API is deliberately small. Workflows can be created and read (and
+// controlled with pause, cancel, resume and reset); tasks and data can only be
+// read. Everything else (update, delete, creating a task or data on its own) is
+// not served: such a request gets 405 Method Not Allowed, because the engine
+// is the only thing that changes these records.
 func NewRouter(e *run.Engine) *interlocutor.Router {
 	s := e.Stores()
 	a := &api{eng: e}
 	rt := interlocutor.NewRouter(interlocutor.WithAPIInfo("go-workflow-service", "0.1.0"))
 	rt.Mount(resource[model.Workflow](WorkflowPath, workflowStore{s.Workflows, e}).
+		Forbid(interlocutor.OpUpdate, interlocutor.OpDelete).
 		Postprocess(hideInternals).
 		Handle("GET /{id}/full", a.workflowFull).
 		Handle("GET /{id}/events", a.workflowEvents).
 		Handle("POST /submit", a.workflowSubmit).
-		Handle("POST /{id}/resume", a.workflowRestart(e.ResumeWorkflow)).
-		Handle("POST /{id}/reset", a.workflowRestart(e.ResetWorkflow)))
-	rt.Mount(resource[model.Task](TaskPath, taskStore{s.Tasks, e}).
+		Handle("POST /{id}/pause", a.workflowControl(e.PauseWorkflow)).
+		Handle("POST /{id}/cancel", a.workflowControl(e.CancelWorkflow)).
+		Handle("POST /{id}/resume", a.workflowControl(e.ResumeWorkflow)).
+		Handle("POST /{id}/reset", a.workflowControl(e.ResetWorkflow)))
+	rt.Mount(resource[model.Task](TaskPath, s.Tasks).
+		Forbid(interlocutor.OpCreate, interlocutor.OpUpdate, interlocutor.OpDelete).
 		Handle("GET /{id}/logs", a.taskLogs))
-	rt.Mount(resource[model.Data](DataPath, s.Data))
+	rt.Mount(resource[model.Data](DataPath, s.Data).
+		Forbid(interlocutor.OpCreate, interlocutor.OpUpdate, interlocutor.OpDelete))
 	rt.HandleFunc("GET /ui/{$}", page("workflow.html", nil))
 	rt.HandleFunc("GET /ui/flow/{id}", func(w http.ResponseWriter, r *http.Request) {
 		page("flowchart.html", map[string]any{"WorkflowId": r.PathValue("id")})(w, r)
