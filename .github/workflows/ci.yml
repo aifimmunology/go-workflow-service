@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            contrib/*/go.sum
+
+      # The contrib modules depend on the root module. A workspace makes them
+      # build against this checkout instead of a released version, so a change
+      # to the engine is tested against its extensions before it is tagged.
+      # (go.work is not committed.)
+      - name: Create workspace
+        run: go work init . ./contrib/argo ./contrib/mongo
+
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "These files need gofmt:"; echo "$unformatted"; exit 1
+          fi
+
+      - name: Check go.mod has no replace directives
+        run: |
+          if grep -n '^replace' go.mod; then
+            echo "root go.mod must not contain replace directives"; exit 1
+          fi
+
+      - name: Vet
+        run: |
+          go vet ./...
+          (cd contrib/argo && go vet ./...)
+          (cd contrib/mongo && go vet ./...)
+
+      - name: Test (root module)
+        run: go test -race -count=1 -timeout 5m ./...
+
+      - name: Test (contrib/argo)
+        run: cd contrib/argo && go test -race -count=1 -timeout 5m ./...
+
+      # Skipped unless WORKFLOW_TEST_MONGO_URI is set; build and vet still run.
+      - name: Test (contrib/mongo)
+        run: cd contrib/mongo && go test -race -count=1 -timeout 5m ./...
+
+      - name: Build the service and the Argo variant
+        run: |
+          go build -o /dev/null .
+          (cd contrib/argo && go build -o /dev/null ./cmd/go-workflow-service-argo)
