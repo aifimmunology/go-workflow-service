@@ -17,9 +17,9 @@ func counts(t *testing.T) (workflows, tasks, data int) {
 		}
 		return l
 	}
-	ws, err := db().Workflows.Find(context.Background(), interlocutor.Filter{}, interlocutor.Page{})
-	ts, err2 := db().Tasks.Find(context.Background(), interlocutor.Filter{}, interlocutor.Page{})
-	ds, err3 := db().Data.Find(context.Background(), interlocutor.Filter{}, interlocutor.Page{})
+	ws, err := testEng.stores.Workflows.Find(context.Background(), interlocutor.Filter{}, interlocutor.Page{})
+	ts, err2 := testEng.stores.Tasks.Find(context.Background(), interlocutor.Filter{}, interlocutor.Page{})
+	ds, err3 := testEng.stores.Data.Find(context.Background(), interlocutor.Filter{}, interlocutor.Page{})
 	return n(len(ws), err), n(len(ts), err2), n(len(ds), err3)
 }
 
@@ -48,14 +48,14 @@ func TestInlineChildWorkflowRunsInsideItsParent(t *testing.T) {
 			Payload: inlineChild(okTask("c1"), okTask("c2", "c1"))},
 		{Key: "after", Executor: flakyExec, DependsOn: []string{"sub"}, Payload: flakyPayload{}},
 	}}
-	if err := SubmitWorkflow(&parent); err != nil {
+	if err := testEng.SubmitWorkflow(&parent); err != nil {
 		t.Fatal(err)
 	}
-	loaded, err := loadWorkflow(parent.Id)
+	loaded, err := testEng.loadWorkflow(parent.Id)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tasks, _ := getTasksForWorkflow(loaded)
+	tasks, _ := testEng.getTasksForWorkflow(loaded)
 	var sub *model.Task
 	for i := range tasks {
 		if tasks[i].Key == "sub" {
@@ -64,10 +64,10 @@ func TestInlineChildWorkflowRunsInsideItsParent(t *testing.T) {
 	}
 	// the inline body was replaced by a reference to a child created with the parent
 	var cp ChildWorkflowPayload
-	if err := NewWorkflowTask(sub).LoadConfig(&cp); err != nil || cp.Workflow != nil || cp.WorkflowId.String() == "" {
+	if err := testEng.NewWorkflowTask(sub).LoadConfig(&cp); err != nil || cp.Workflow != nil || cp.WorkflowId.String() == "" {
 		t.Fatalf("payload not rewritten: %+v %v", sub.Payload, err)
 	}
-	child, err := loadWorkflow(cp.WorkflowId)
+	child, err := testEng.loadWorkflow(cp.WorkflowId)
 	if err != nil {
 		t.Fatalf("child workflow was not created: %v", err)
 	}
@@ -75,10 +75,10 @@ func TestInlineChildWorkflowRunsInsideItsParent(t *testing.T) {
 		t.Errorf("child class %q: nothing else should be able to claim it", child.Class)
 	}
 	waitForWorkflow(t, parent.Id)
-	if p, _ := loadWorkflow(parent.Id); p.Status != model.StatusSucceeded {
-		t.Fatalf("parent ended %s: %s", p.Status, NewRunWorkflow(p).GetMessage())
+	if p, _ := testEng.loadWorkflow(parent.Id); p.Status != model.StatusSucceeded {
+		t.Fatalf("parent ended %s: %s", p.Status, testEng.NewRunWorkflow(p).GetMessage())
 	}
-	if c, _ := loadWorkflow(cp.WorkflowId); c.Status != model.StatusSucceeded {
+	if c, _ := testEng.loadWorkflow(cp.WorkflowId); c.Status != model.StatusSucceeded {
 		t.Errorf("child ended %s", c.Status)
 	}
 	if flakyCount("c1") != 1 || flakyCount("c2") != 1 {
@@ -92,11 +92,11 @@ func TestFailedChildFailsParentTask(t *testing.T) {
 	bad["payload"] = map[string]any{"failTimes": 100, "permanent": true}
 	parent := model.Workflow{Name: "parent-bad-child", Class: workflowTestingClass, Tasks: []model.Task{
 		{Key: "sub", Executor: model.WorkflowExecutor, Payload: inlineChild(bad)}}}
-	if err := SubmitWorkflow(&parent); err != nil {
+	if err := testEng.SubmitWorkflow(&parent); err != nil {
 		t.Fatal(err)
 	}
 	waitForWorkflow(t, parent.Id)
-	p, _ := loadWorkflow(parent.Id)
+	p, _ := testEng.loadWorkflow(parent.Id)
 	if p.Status != model.StatusHardFailed {
 		t.Fatalf("parent should fail, was %s", p.Status)
 	}
@@ -133,7 +133,7 @@ func TestInlineChildRollsBackWithItsParent(t *testing.T) {
 				"workflow":   map[string]any{"name": "c", "tasks": []any{okTask("a")}}}}}},
 	} {
 		wf := wf
-		err := CreateWorkflow(&wf)
+		err := testEng.CreateWorkflow(&wf)
 		if err == nil {
 			t.Errorf("%s: should have been rejected", name)
 			continue
@@ -154,7 +154,7 @@ func TestInlineChildNestingIsBounded(t *testing.T) {
 	}
 	wf := model.Workflow{Name: "deep", Class: "rollback", Tasks: []model.Task{
 		{Key: "top", Executor: model.WorkflowExecutor, Payload: inlineChild(task)}}}
-	err := CreateWorkflow(&wf)
+	err := testEng.CreateWorkflow(&wf)
 	if err == nil || !strings.Contains(err.Error(), "nested") {
 		t.Fatalf("deep nesting should be rejected, got %v", err)
 	}
@@ -167,14 +167,14 @@ func TestDryRunCreatesNothing(t *testing.T) {
 	w0, t0, d0 := counts(t)
 	wf := model.Workflow{Name: "dry", Class: workflowTestingClass, Data: model.DataMap{"a": 1}, Tasks: []model.Task{
 		{Key: "sub", Executor: model.WorkflowExecutor, Payload: inlineChild(okTask("a"))}}}
-	if err := DryRunWorkflow(&wf); err != nil {
+	if err := testEng.DryRunWorkflow(&wf); err != nil {
 		t.Fatal(err)
 	}
 	if w, tk, d := counts(t); w != w0 || tk != t0 || d != d0 {
 		t.Errorf("dry run left records behind: %d %d %d", w-w0, tk-t0, d-d0)
 	}
 	bad := model.Workflow{Name: "dry-bad", Tasks: []model.Task{{Key: "x", Executor: "No Such Executor"}}}
-	if err := DryRunWorkflow(&bad); err == nil {
+	if err := testEng.DryRunWorkflow(&bad); err == nil {
 		t.Error("dry run should report an invalid workflow")
 	}
 	if w, tk, d := counts(t); w != w0 || tk != t0 || d != d0 {
@@ -187,23 +187,23 @@ func TestDryRunCreatesNothing(t *testing.T) {
 func TestInlineChildIsPausedAndUnclaimable(t *testing.T) {
 	parent := model.Workflow{Name: "parent-paused", Class: "nobody-serves-this", Tasks: []model.Task{
 		{Key: "sub", Executor: model.WorkflowExecutor, Payload: inlineChild(okTask("a"))}}}
-	if err := CreateWorkflow(&parent); err != nil {
+	if err := testEng.CreateWorkflow(&parent); err != nil {
 		t.Fatal(err)
 	}
-	loaded, _ := loadWorkflow(parent.Id)
-	tasks, _ := getTasksForWorkflow(loaded)
+	loaded, _ := testEng.loadWorkflow(parent.Id)
+	tasks, _ := testEng.getTasksForWorkflow(loaded)
 	var cp ChildWorkflowPayload
-	if err := NewWorkflowTask(&tasks[0]).LoadConfig(&cp); err != nil {
+	if err := testEng.NewWorkflowTask(&tasks[0]).LoadConfig(&cp); err != nil {
 		t.Fatal(err)
 	}
-	child, err := loadWorkflow(cp.WorkflowId)
+	child, err := testEng.loadWorkflow(cp.WorkflowId)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if child.Status != model.StatusPaused {
 		t.Errorf("child status %s, want Paused", child.Status)
 	}
-	available, err := getAvailableWorkflows("") // what a monitor serving every class would see
+	available, err := testEng.getAvailableWorkflows("") // what a monitor serving every class would see
 	if err != nil {
 		t.Fatal(err)
 	}

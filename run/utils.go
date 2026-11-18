@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
-	"sync"
 
 	"github.com/aifimmunology/go-interlocutor"
 	"github.com/aifimmunology/go-workflow-service/internal/log"
@@ -20,32 +19,6 @@ import (
 )
 
 const wkflEngine = "Workflow Engine"
-
-var (
-	stores   *store.Stores
-	storesMu sync.RWMutex
-)
-
-// Init gives the engine its database. Call it once before submitting or
-// monitoring workflows.
-func Init(s *store.Stores) {
-	storesMu.Lock()
-	defer storesMu.Unlock()
-	stores = s
-}
-
-func db() *store.Stores {
-	storesMu.RLock()
-	defer storesMu.RUnlock()
-	if stores == nil {
-		panic("run.Init has not been called")
-	}
-	return stores
-}
-
-type Saver interface {
-	Save() error
-}
 
 type taskNode struct {
 	id   int64
@@ -63,6 +36,7 @@ func (t *taskNode) String() string {
 // tracker remembers what a save created, so a failed save can undo it. A nil
 // tracker records nothing.
 type tracker struct {
+	eng                           *Engine
 	taskIDs, dataIDs, workflowIDs []uuid.UUID
 	depth                         int // nesting of inline child workflows being created
 }
@@ -93,44 +67,44 @@ func (tr *tracker) rollback() {
 	ctx := context.Background()
 	gone := func(err error) bool { return err == nil || interlocutor.KindOf(err) == interlocutor.KindNotFound }
 	for _, id := range tr.workflowIDs {
-		if _, err := db().Workflows.Delete(ctx, id); !gone(err) {
+		if _, err := tr.eng.stores.Workflows.Delete(ctx, id); !gone(err) {
 			log.Main.Error("rollback: could not delete workflow", log.D{"workflow": id, "error": err.Error()})
 		}
 	}
 	for _, id := range tr.taskIDs {
-		if _, err := db().Tasks.Delete(ctx, id); !gone(err) {
+		if _, err := tr.eng.stores.Tasks.Delete(ctx, id); !gone(err) {
 			log.Main.Error("rollback: could not delete task", log.D{"task": id, "error": err.Error()})
 		}
 	}
 	for _, id := range tr.dataIDs {
-		if _, err := db().Data.Delete(ctx, id); !gone(err) {
+		if _, err := tr.eng.stores.Data.Delete(ctx, id); !gone(err) {
 			log.Main.Error("rollback: could not delete data", log.D{"data": id, "error": err.Error()})
 		}
 	}
-	*tr = tracker{}
+	*tr = tracker{eng: tr.eng}
 }
 
-func SaveData(d *model.Data) error {
+func (eng *Engine) SaveData(d *model.Data) error {
 	if d == nil {
 		return fmt.Errorf("data was nil. Nothing to save")
 	}
-	_, e := saveDataTx(d.Id, d, nil)
+	_, e := eng.saveDataTx(d.Id, d, nil)
 	return e
 }
 
-func saveDataInternal(id uuid.UUID, d *model.Data) (uuid.UUID, error) {
-	return saveDataTx(id, d, nil)
+func (eng *Engine) saveDataInternal(id uuid.UUID, d *model.Data) (uuid.UUID, error) {
+	return eng.saveDataTx(id, d, nil)
 }
 
 // saveDataTx creates the data record (or updates it, if id is set), recording
 // a creation in tr.
-func saveDataTx(id uuid.UUID, d *model.Data, tr *tracker) (uuid.UUID, error) {
+func (eng *Engine) saveDataTx(id uuid.UUID, d *model.Data, tr *tracker) (uuid.UUID, error) {
 	if d == nil || d.D == nil {
 		return id, nil
 	}
 	ctx := context.Background()
 	if id != uuid.Nil {
-		current, de := loadData(id)
+		current, de := eng.loadData(id)
 		if de != nil {
 			return uuid.Nil, interlocutor.BadRequest("unable to load existing data %s, cannot save new data. %s",
 				id, de.Error())
@@ -142,12 +116,12 @@ func saveDataTx(id uuid.UUID, d *model.Data, tr *tracker) (uuid.UUID, error) {
 			}
 		}
 		d.Id = id
-		_, e := db().Data.Update(ctx, id, store.PatchOf(d), nil)
+		_, e := eng.stores.Data.Update(ctx, id, store.PatchOf(d), nil)
 		return id, e
 	}
 	d.Id = uuid.New()
 	_ = d.ValidateCreate()
-	created, e := db().Data.Create(ctx, d)
+	created, e := eng.stores.Data.Create(ctx, d)
 	if e != nil {
 		d.Id = uuid.Nil
 		return uuid.Nil, e
@@ -157,17 +131,17 @@ func saveDataTx(id uuid.UUID, d *model.Data, tr *tracker) (uuid.UUID, error) {
 	return d.Id, nil
 }
 
-func SaveTask(t *model.Task) error { return saveTaskTx(t, nil, false) }
+func (eng *Engine) SaveTask(t *model.Task) error { return eng.saveTaskTx(t, nil, false) }
 
 // CreateTask creates a task even if its Id is already set (as it is when the
 // task came from the REST API), along with the data attached to it. Either
 // both are created or neither is.
-func CreateTask(t *model.Task) error { return saveTaskTx(t, nil, true) }
+func (eng *Engine) CreateTask(t *model.Task) error { return eng.saveTaskTx(t, nil, true) }
 
-func saveTaskTx(t *model.Task, tr *tracker, forceCreate bool) (err error) {
+func (eng *Engine) saveTaskTx(t *model.Task, tr *tracker, forceCreate bool) (err error) {
 	own := tr == nil
 	if own {
-		tr = &tracker{}
+		tr = &tracker{eng: eng}
 	}
 	creating := forceCreate || t.Id == uuid.Nil
 	origData := t.OutputDataId
@@ -180,25 +154,18 @@ func saveTaskTx(t *model.Task, tr *tracker, forceCreate bool) (err error) {
 		}
 	}()
 	// a task that can't be run is rejected now, not when its workflow runs
-	runner, e := getTaskRunner(t)
+	runner, e := eng.getTaskRunner(t)
 	if e != nil {
 		return interlocutor.BadRequest("%s", e.Error())
 	}
 	if creating {
-		if e := createInlineChild(t, tr); e != nil {
+		if e := eng.createInlineChild(t, tr); e != nil {
 			return e
-		}
-		//do we have a payload that saves?
-		if ps, is := t.Payload.(Saver); is {
-			if e := ps.Save(); e != nil {
-				return interlocutor.BadRequest("could not save task payload, cannot save task. %s", e.Error())
-			}
-			log.Main.Info("Saved task payload", log.D{"task": t.Key, "executor": t.Executor.String()})
 		}
 	}
 
 	//save any data that came in attached to the object
-	id, e := saveDataTx(t.OutputDataId, &model.Data{D: t.Data}, tr)
+	id, e := eng.saveDataTx(t.OutputDataId, &model.Data{D: t.Data}, tr)
 	if e != nil {
 		return e
 	}
@@ -209,7 +176,7 @@ func saveTaskTx(t *model.Task, tr *tracker, forceCreate bool) (err error) {
 	//set expected runtime if the client didn't set them
 	if t.ExpectedRunMinutes == 0 {
 		//set a dummy task so we can get the expected runtime
-		runner.SetTask(&workflowTaskImpl{Task: t})
+		runner.SetTask(&workflowTaskImpl{Task: t, eng: eng})
 		t.ExpectedRunMinutes = int(runner.ExpectedRuntime().Minutes())
 	}
 	ctx := context.Background()
@@ -221,7 +188,7 @@ func saveTaskTx(t *model.Task, tr *tracker, forceCreate bool) (err error) {
 			t.Id = uuid.Nil
 			return e
 		}
-		created, e := db().Tasks.Create(ctx, t)
+		created, e := eng.stores.Tasks.Create(ctx, t)
 		if e != nil {
 			t.Id = uuid.Nil
 			return e
@@ -230,40 +197,40 @@ func saveTaskTx(t *model.Task, tr *tracker, forceCreate bool) (err error) {
 		tr.task(t.Id)
 		return nil
 	}
-	_, e = db().Tasks.Update(ctx, t.Id, store.PatchOf(t), nil)
+	_, e = eng.stores.Tasks.Update(ctx, t.Id, store.PatchOf(t), nil)
 	return e
 }
 
 // NB: SaveWorkflow, SaveTask, and SaveData are exported because it's handy
 // for creating mock workflows in unit tests
-func SaveWorkflow(w *model.Workflow) error { return saveWorkflow(w, "") }
+func (eng *Engine) SaveWorkflow(w *model.Workflow) error { return eng.saveWorkflow(w, "") }
 
 // CreateWorkflow is how a workflow is submitted: it creates the workflow's
 // Tasks (in dependency order) and Data first, then the workflow itself with
 // their ids, then writes the workflow id back into each task. If anything
 // fails, everything it created is deleted again and the error is returned.
 // Unlike SaveWorkflow it creates even if w.Id is already set.
-func CreateWorkflow(w *model.Workflow) error { return saveWorkflowTx(w, "", true) }
+func (eng *Engine) CreateWorkflow(w *model.Workflow) error { return eng.saveWorkflowTx(w, "", true) }
 
-func saveWorkflow(w *model.Workflow, owner string) error {
-	return saveWorkflowTx(w, owner, w.Id == uuid.Nil)
+func (eng *Engine) saveWorkflow(w *model.Workflow, owner string) error {
+	return eng.saveWorkflowTx(w, owner, w.Id == uuid.Nil)
 }
 
 // saveWorkflowTx saves a workflow. With a non-empty owner the save is fenced:
 // it only happens if owner still holds the workflow's lease, otherwise
 // ErrLeaseLost.
-func saveWorkflowTx(w *model.Workflow, owner string, create bool) error {
-	return saveWorkflowIn(w, owner, create, nil)
+func (eng *Engine) saveWorkflowTx(w *model.Workflow, owner string, create bool) error {
+	return eng.saveWorkflowIn(w, owner, create, nil)
 }
 
 // saveWorkflowIn is saveWorkflowTx with an optional tracker from the caller. A
 // caller that passes one (an inline child workflow being created for its
 // parent, or a dry run) owns the rollback: this call records what it creates
 // in the tracker and leaves the undoing to the caller.
-func saveWorkflowIn(w *model.Workflow, owner string, create bool, shared *tracker) (err error) {
+func (eng *Engine) saveWorkflowIn(w *model.Workflow, owner string, create bool, shared *tracker) (err error) {
 	tr, own := shared, shared == nil
 	if own {
-		tr = &tracker{}
+		tr = &tracker{eng: eng}
 	}
 	origTaskIDs, origDataID, origTasks, origData := len(w.TaskIds), w.DataId, w.Tasks, w.Data
 	defer func() {
@@ -293,7 +260,7 @@ func saveWorkflowIn(w *model.Workflow, owner string, create bool, shared *tracke
 			return interlocutor.BadRequest("%s", e.Error())
 		}
 		for idx := range w.Tasks {
-			if e := saveTaskTx(&(w.Tasks[idx]), tr, false); e != nil {
+			if e := eng.saveTaskTx(&(w.Tasks[idx]), tr, false); e != nil {
 				return annotate(e, "task %q", w.Tasks[idx].Key)
 			}
 			log.Main.Info("Created new task for workflow",
@@ -302,7 +269,7 @@ func saveWorkflowIn(w *model.Workflow, owner string, create bool, shared *tracke
 			newTasks = append(newTasks, w.Tasks[idx].Id)
 		}
 	}
-	id, e := saveDataTx(w.DataId, &model.Data{Class: w.Class, D: w.Data}, tr)
+	id, e := eng.saveDataTx(w.DataId, &model.Data{Class: w.Class, D: w.Data}, tr)
 	if e != nil {
 		return e
 	}
@@ -321,7 +288,7 @@ func saveWorkflowIn(w *model.Workflow, owner string, create bool, shared *tracke
 			w.Id = uuid.New()
 			toSave.Id = w.Id
 		}
-		created, e := db().Workflows.Create(ctx, &toSave)
+		created, e := eng.stores.Workflows.Create(ctx, &toSave)
 		if e != nil {
 			if generated {
 				w.Id = uuid.Nil
@@ -341,13 +308,13 @@ func saveWorkflowIn(w *model.Workflow, owner string, create bool, shared *tracke
 		if owner != "" {
 			cond = interlocutor.Filter{"claimedBy": owner}
 		}
-		if _, e := db().Workflows.Update(ctx, w.Id, store.PatchOf(&toSave), cond); e != nil {
+		if _, e := eng.stores.Workflows.Update(ctx, w.Id, store.PatchOf(&toSave), cond); e != nil {
 			return fenced(e)
 		}
 	}
 	// tell each new task which workflow it belongs to
 	for _, tid := range newTasks {
-		if _, e := db().Tasks.Update(ctx, tid, interlocutor.Patch{"workflowId": w.Id}, nil); e != nil {
+		if _, e := eng.stores.Tasks.Update(ctx, tid, interlocutor.Patch{"workflowId": w.Id}, nil); e != nil {
 			return fmt.Errorf("could not attach task %s to workflow %s: %w", tid, w.Id, e)
 		}
 	}
@@ -358,7 +325,7 @@ func saveWorkflowIn(w *model.Workflow, owner string, create bool, shared *tracke
 	return nil
 }
 
-func getAvailableWorkflows(class string) ([]model.Workflow, error) {
+func (eng *Engine) getAvailableWorkflows(class string) ([]model.Workflow, error) {
 	f := interlocutor.Filter{
 		"status": map[string]any{"$in": []any{
 			string(model.StatusReady),
@@ -366,10 +333,10 @@ func getAvailableWorkflows(class string) ([]model.Workflow, error) {
 	if class != "" { // empty class monitors every class
 		f["class"] = class
 	}
-	return getWorkflowsForQueryFilter(f)
+	return eng.getWorkflowsForQueryFilter(f)
 }
 
-func getTasksForWorkflow(workflow *model.Workflow) ([]model.Task, error) {
+func (eng *Engine) getTasksForWorkflow(workflow *model.Workflow) ([]model.Task, error) {
 	if len(workflow.TaskIds) == 0 {
 		return nil, fmt.Errorf("workflow %s, id %s contains no tasks", workflow.Name, workflow.Id)
 	}
@@ -377,24 +344,24 @@ func getTasksForWorkflow(workflow *model.Workflow) ([]model.Task, error) {
 	for i, id := range workflow.TaskIds {
 		ids[i] = id
 	}
-	return db().Tasks.Find(context.Background(),
+	return eng.stores.Tasks.Find(context.Background(),
 		interlocutor.Filter{"id": map[string]any{"$in": ids}}, interlocutor.Page{})
 }
 
-func getWorkflowsForQueryFilter(filter interlocutor.Filter) ([]model.Workflow, error) {
-	return db().Workflows.Find(context.Background(), filter, interlocutor.Page{})
+func (eng *Engine) getWorkflowsForQueryFilter(filter interlocutor.Filter) ([]model.Workflow, error) {
+	return eng.stores.Workflows.Find(context.Background(), filter, interlocutor.Page{})
 }
 
-func loadData(dataId uuid.UUID) (*model.Data, error) {
-	return db().Data.Get(context.Background(), dataId)
+func (eng *Engine) loadData(dataId uuid.UUID) (*model.Data, error) {
+	return eng.stores.Data.Get(context.Background(), dataId)
 }
 
-func loadTask(taskId uuid.UUID) (*model.Task, error) {
-	return db().Tasks.Get(context.Background(), taskId)
+func (eng *Engine) loadTask(taskId uuid.UUID) (*model.Task, error) {
+	return eng.stores.Tasks.Get(context.Background(), taskId)
 }
 
-func loadWorkflow(wid uuid.UUID) (*model.Workflow, error) {
-	return db().Workflows.Get(context.Background(), wid)
+func (eng *Engine) loadWorkflow(wid uuid.UUID) (*model.Workflow, error) {
+	return eng.stores.Workflows.Get(context.Background(), wid)
 }
 
 func getTaskGraph(tasks []model.Task) (*simple.DirectedGraph, error) {
@@ -452,8 +419,11 @@ func orderTasks(tasks []model.Task) error {
 	}
 }
 
-func getTaskRunner(task *model.Task) (TaskRunner, error) {
-	if r, has := taskRunnerMap[task.Executor]; has {
+func (eng *Engine) getTaskRunner(task *model.Task) (TaskRunner, error) {
+	eng.runnersMu.RLock()
+	r, has := eng.runners[task.Executor]
+	eng.runnersMu.RUnlock()
+	if has {
 		// create a new instance of the runner
 		rt := reflect.New(r.Elem()).Interface()
 		if runner, ok := rt.(TaskRunner); !ok {

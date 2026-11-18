@@ -55,6 +55,7 @@ type wkflImpl struct {
 	Tasks []WorkflowTask  `json:"tasks"`
 	Data  *model.Data     `json:"data"`
 
+	eng   *Engine     // where this workflow is stored
 	mon   *Monitor    // the monitor running this workflow, if any
 	owner string      // set when we hold the workflow's lease: writes are fenced on it
 	lost  atomic.Bool // set when we discover we no longer hold the lease
@@ -80,6 +81,9 @@ func (w *wkflImpl) MarshalJSON() ([]byte, error) {
 
 func (w *wkflImpl) monitor() *Monitor { return w.mon }
 
+// engine is how code that holds a Workflow finds its engine.
+func (w *wkflImpl) engine() *Engine { return w.eng }
+
 // Lost reports whether another monitor has taken this workflow over.
 func (w *wkflImpl) Lost() bool { return w.lost.Load() }
 
@@ -91,7 +95,7 @@ func (w *wkflImpl) monitorID() string {
 }
 
 func (w *wkflImpl) AddTask(t *model.Task) error {
-	if e := SaveTask(t); e != nil {
+	if e := w.eng.SaveTask(t); e != nil {
 		return e
 	}
 	w.mu.Lock()
@@ -139,7 +143,7 @@ func (w *wkflImpl) outputLocked() model.DataMap {
 	if w.Data == nil {
 		if w.Wkfl.DataId == uuid.Nil {
 			w.Data = &model.Data{D: model.DataMap{}}
-		} else if d, e := loadData(w.Wkfl.DataId); e != nil {
+		} else if d, e := w.eng.loadData(w.Wkfl.DataId); e != nil {
 			log.Main.Error("Failed to load data for workflow.",
 				log.D{"error": e.Error(), "workflow": w.Wkfl.Id.String()})
 			w.Data = &model.Data{D: model.DataMap{}}
@@ -249,7 +253,7 @@ func (w *wkflImpl) Save() {
 }
 
 func (w *wkflImpl) saveLocked() {
-	if id, e := saveDataInternal(w.Wkfl.DataId, w.Data); e != nil {
+	if id, e := w.eng.saveDataInternal(w.Wkfl.DataId, w.Data); e != nil {
 		log.Main.Error("Failed to save workflow data.",
 			log.D{
 				"error":      e.Error(),
@@ -259,7 +263,7 @@ func (w *wkflImpl) saveLocked() {
 	} else {
 		w.Wkfl.DataId = id
 	}
-	if e := saveWorkflow(w.Wkfl, w.owner); e != nil {
+	if e := w.eng.saveWorkflow(w.Wkfl, w.owner); e != nil {
 		if errors.Is(e, ErrLeaseLost) {
 			w.lost.Store(true)
 		}
@@ -278,7 +282,7 @@ func (w *wkflImpl) reloadLocked() error {
 	if w.Wkfl.Id == uuid.Nil {
 		return fmt.Errorf("Cannot reload a workflow that has not been saved yet")
 	}
-	wkfl, e := loadWorkflow(w.Wkfl.Id)
+	wkfl, e := w.eng.loadWorkflow(w.Wkfl.Id)
 	if e != nil {
 		return e
 	}
@@ -385,7 +389,7 @@ func (w *wkflImpl) WorkflowTasks() ([]WorkflowTask, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.Tasks == nil {
-		tasks, e := getTasksForWorkflow(w.Wkfl)
+		tasks, e := w.eng.getTasksForWorkflow(w.Wkfl)
 		if e != nil {
 			return nil, e
 		} else if oe := orderTasks(tasks); oe != nil {
@@ -397,7 +401,7 @@ func (w *wkflImpl) WorkflowTasks() ([]WorkflowTask, error) {
 			Old code looked like this:
 
 			for _, task := range tasks {
-			  r = append(r, NewWorkflowTask(&task))
+			  r = append(r, w.eng.NewWorkflowTask(&task))
 			}
 
 			But that passed a pointer to the value of task, which changed with iteration
@@ -406,7 +410,7 @@ func (w *wkflImpl) WorkflowTasks() ([]WorkflowTask, error) {
 			This bites me. Every. Single. Time.
 		*/
 		for idx := range tasks {
-			t := NewWorkflowTask(&tasks[idx]).(*workflowTaskImpl)
+			t := w.eng.NewWorkflowTask(&tasks[idx]).(*workflowTaskImpl)
 			t.monitorID = w.monitorID()
 			r = append(r, t)
 		}
@@ -415,12 +419,12 @@ func (w *wkflImpl) WorkflowTasks() ([]WorkflowTask, error) {
 	return slices.Clone(w.Tasks), nil
 }
 
-func NewRunWorkflow(w *model.Workflow) *wkflImpl {
-	return &wkflImpl{Wkfl: w}
+func (eng *Engine) NewRunWorkflow(w *model.Workflow) *wkflImpl {
+	return &wkflImpl{Wkfl: w, eng: eng}
 }
 
 func (m *Monitor) newWorkflow(w *model.Workflow) *wkflImpl {
-	return &wkflImpl{Wkfl: w, mon: m}
+	return &wkflImpl{Wkfl: w, mon: m, eng: m.eng}
 }
 
 func hardFailWorkflow(wkfl Workflow, e error) {

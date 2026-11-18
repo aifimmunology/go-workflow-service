@@ -28,13 +28,13 @@ func writeErr(w http.ResponseWriter, code int, msg string) {
 }
 
 // taskLogs: GET /task/{id}/logs
-func taskLogs(w http.ResponseWriter, r *http.Request) {
+func (a *api) taskLogs(w http.ResponseWriter, r *http.Request) {
 	id, err := pathID(r)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "id is not a valid UUID")
 		return
 	}
-	task, err := run.GetTask(id)
+	task, err := a.eng.GetTask(id)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, err.Error())
 		return
@@ -42,7 +42,7 @@ func taskLogs(w http.ResponseWriter, r *http.Request) {
 	resp := model.TaskLogs{
 		Id: task.Id, Name: task.Key, Status: string(task.Status), AuditInfo: task.AuditInfo,
 		Logs: []string{}}
-	if runner, te := run.NewWorkflowTask(task).Runner(); te != nil {
+	if runner, te := a.eng.NewWorkflowTask(task).Runner(); te != nil {
 		resp.Logs = append(resp.Logs, fmt.Sprintf("Unable to fetch logs. %s", te))
 	} else if l, is := runner.(run.Logger); is {
 		if logs, le := l.Logs(); le != nil {
@@ -60,13 +60,13 @@ func taskLogs(w http.ResponseWriter, r *http.Request) {
 }
 
 // workflowFull: GET /workflow/{id}/full, the workflow with its tasks and data inlined.
-func workflowFull(w http.ResponseWriter, r *http.Request) {
+func (a *api) workflowFull(w http.ResponseWriter, r *http.Request) {
 	id, err := pathID(r)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "id is not a valid UUID")
 		return
 	}
-	wf, err := run.GetWorkflow(id)
+	wf, err := a.eng.GetWorkflow(id)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, err.Error())
 		return
@@ -81,7 +81,7 @@ func workflowFull(w http.ResponseWriter, r *http.Request) {
 }
 
 // workflowEvents: GET /workflow/{id}/events, server-sent events until the workflow finishes.
-func workflowEvents(w http.ResponseWriter, r *http.Request) {
+func (a *api) workflowEvents(w http.ResponseWriter, r *http.Request) {
 	id, err := pathID(r)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "id is not a valid UUID")
@@ -96,7 +96,7 @@ func workflowEvents(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	for {
-		wf, err := run.GetWorkflow(id)
+		wf, err := a.eng.GetWorkflow(id)
 		if err != nil {
 			fmt.Fprintf(w, "event: error\ndata: %q\n\n", err.Error())
 			flusher.Flush()
@@ -142,7 +142,7 @@ const maxDefinitionBytes = 1 << 20
 // and creates the workflow exactly as POST /workflow does. With dryRun=true it
 // validates the definition and creates nothing, answering with the definition
 // as it would be submitted (variables replaced).
-func workflowSubmit(w http.ResponseWriter, r *http.Request) {
+func (a *api) workflowSubmit(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxDefinitionBytes))
 	if err != nil {
 		writeErr(w, http.StatusRequestEntityTooLarge,
@@ -163,19 +163,19 @@ func workflowSubmit(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	if r.URL.Query().Get("dryRun") == "true" {
 		resolved, _ := json.Marshal(wf) // as submitted, before the engine rewrites inline children
-		if err := run.DryRunWorkflow(wf); err != nil {
+		if err := a.eng.DryRunWorkflow(wf); err != nil {
 			writeErr(w, statusOf(err), err.Error())
 			return
 		}
 		fmt.Fprintf(w, `{"valid":true,"workflow":%s}`, resolved)
 		return
 	}
-	if err := run.CreateWorkflow(wf); err != nil {
+	if err := a.eng.CreateWorkflow(wf); err != nil {
 		writeErr(w, statusOf(err), err.Error())
 		return
 	}
-	run.WakeMonitors()
-	out, err := run.LoadWorkflow(wf.Id)
+	a.eng.WakeMonitors()
+	out, err := a.eng.LoadWorkflow(wf.Id)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -187,7 +187,7 @@ func workflowSubmit(w http.ResponseWriter, r *http.Request) {
 
 // workflowRestart returns the handler for POST /workflow/{id}/resume and
 // /reset.
-func workflowRestart(op func(uuid.UUID) (*model.Workflow, error)) http.HandlerFunc {
+func (a *api) workflowRestart(op func(uuid.UUID) (*model.Workflow, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id, err := pathID(r)
 		if err != nil {

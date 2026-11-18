@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -163,7 +164,7 @@ func TestHTTPPollerTaskRunner_Integration_StatusTransition(t *testing.T) {
 	}
 
 	// Submit workflow
-	if e := SubmitWorkflow(&workflow); e != nil {
+	if e := testEng.SubmitWorkflow(&workflow); e != nil {
 		t.Error(e)
 		return
 	}
@@ -172,7 +173,7 @@ func TestHTTPPollerTaskRunner_Integration_StatusTransition(t *testing.T) {
 	waitForWorkflow(t, workflow.Id)
 
 	// Load the completed workflow and verify task results
-	if loaded, e := loadWorkflow(workflow.Id); e != nil {
+	if loaded, e := testEng.loadWorkflow(workflow.Id); e != nil {
 		t.Error(e)
 	} else if tasks, te := getWorkflowTasks(loaded, false); te != nil {
 		t.Error(te)
@@ -308,10 +309,10 @@ func TestHTTPTaskRunner_DirectUnit_Success(t *testing.T) {
 			"data":          "test data"})
 
 	// Verify workflow output contains expected data
-	loaded, e := loadWorkflow(workflow.Id)
+	loaded, e := testEng.loadWorkflow(workflow.Id)
 	if e != nil {
 		t.Error(e)
-	} else if output, exists := NewRunWorkflow(loaded).GetOutput()[httpTestDataKey]; !exists {
+	} else if output, exists := testEng.NewRunWorkflow(loaded).GetOutput()[httpTestDataKey]; !exists {
 		t.Errorf("Expected output key %s not found", httpTestDataKey)
 	} else if output != testHttpResponse {
 		t.Errorf("Expected output %s, but found %s", testResponseData, output)
@@ -344,15 +345,15 @@ func TestHTTPTaskRunner_PayloadValidation(t *testing.T) {
 	validPayload := HttpTaskPayload{
 		URL:            "http://example.com",
 		ExpectedStatus: http.StatusOK,
-		Retries:        0, // Should be set to default
+		Retries:        0, // no retries by default
 	}
 
 	if e := validPayload.Validate(); e != nil {
 		t.Errorf("Valid payload should not return error: %v", e)
 	}
 
-	if validPayload.Retries != defaultRetries {
-		t.Errorf("Retries should be set to default %d, got %d", defaultRetries, validPayload.Retries)
+	if validPayload.Retries != 0 {
+		t.Errorf("an HTTP task must not get retries it did not ask for, got %d", validPayload.Retries)
 	}
 
 	runner := &httpPollerTaskRunner{}
@@ -540,14 +541,14 @@ func submitAndValidate(t *testing.T,
 	workflow *model.Workflow,
 	expectedStatus model.Status,
 	expectedTasks []taskTuple) {
-	if e := SubmitWorkflow(workflow); e != nil {
+	if e := testEng.SubmitWorkflow(workflow); e != nil {
 		t.Error(e)
 		return
 	}
 	waitForWorkflow(t, workflow.Id)
 
 	// Load the completed workflow and verify task results
-	if loaded, e := loadWorkflow(workflow.Id); e != nil {
+	if loaded, e := testEng.loadWorkflow(workflow.Id); e != nil {
 		t.Error(e)
 	} else if loaded.Status != expectedStatus {
 		t.Errorf("Expected workflow status %s, but found %s",
@@ -600,7 +601,7 @@ func WorkflowForRequest(r *http.Request) (Workflow, error) {
 	if err != nil {
 		return nil, err
 	}
-	return GetWorkflow(id)
+	return testEng.GetWorkflow(id)
 }
 
 func TaskForRequest(r *http.Request) (WorkflowTask, error) {
@@ -608,9 +609,48 @@ func TaskForRequest(r *http.Request) (WorkflowTask, error) {
 	if err != nil {
 		return nil, err
 	}
-	t, err := loadTask(id)
+	t, err := testEng.loadTask(id)
 	if err != nil {
 		return nil, err
 	}
-	return NewWorkflowTask(t), nil
+	return testEng.NewWorkflowTask(t), nil
+}
+
+// An HTTP task makes one request unless it asks for more.
+func TestHTTPTaskDoesNotRetryByDefault(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+	submitAndValidate(t, &model.Workflow{Name: "HTTP No Retry", Class: workflowTestingClass,
+		Tasks: []model.Task{{Key: httpTaskKey, Executor: model.HTTPExecutor,
+			Payload: HttpTaskPayload{URL: server.URL, ExpectedStatus: http.StatusOK}}}},
+		model.StatusHardFailed,
+		[]taskTuple{{key: httpTaskKey, status: model.StatusHardFailed}})
+	time.Sleep(200 * time.Millisecond)
+	if n := requests.Load(); n != 1 {
+		t.Errorf("%d requests, want exactly 1 (no retries unless asked)", n)
+	}
+}
+
+func TestHTTPTaskRetriesWhenAsked(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if requests.Add(1) == 1 {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Write([]byte(`{}`))
+	}))
+	defer server.Close()
+	submitAndValidate(t, &model.Workflow{Name: "HTTP With Retry", Class: workflowTestingClass,
+		Tasks: []model.Task{{Key: httpTaskKey, Executor: model.HTTPExecutor,
+			Payload: HttpTaskPayload{URL: server.URL, ExpectedStatus: http.StatusOK, Retries: 1}}}},
+		model.StatusSucceeded,
+		[]taskTuple{{key: httpTaskKey, status: model.StatusSucceeded}})
+	if n := requests.Load(); n != 2 {
+		t.Errorf("%d requests, want 2 (one failure, one retry)", n)
+	}
 }

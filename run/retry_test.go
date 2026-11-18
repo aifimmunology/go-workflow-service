@@ -73,7 +73,11 @@ func (r *flakyNoRetryRunner) CanRetry() bool { return false }
 func init() {
 	RegisterTaskRunner(flakyExec, &flakyRunner{})
 	RegisterTaskRunner(flakyNoRetryExe, &flakyNoRetryRunner{})
-	retrySleep = func(d time.Duration) {
+}
+
+// installRetrySleep makes the engine record retry backoffs instead of waiting them out.
+func installRetrySleep(e *Engine) {
+	e.sleep = func(d time.Duration) {
 		delaysMu.Lock()
 		delays = append(delays, d)
 		delaysMu.Unlock()
@@ -94,15 +98,15 @@ func runFlaky(t *testing.T, name string, task model.Task) (*model.Workflow, *mod
 		task.Executor = flakyExec
 	}
 	wf := model.Workflow{Name: name, Class: workflowTestingClass, Tasks: []model.Task{task}}
-	if err := SubmitWorkflow(&wf); err != nil {
+	if err := testEng.SubmitWorkflow(&wf); err != nil {
 		t.Fatal(err)
 	}
 	waitForWorkflow(t, wf.Id)
-	loaded, err := loadWorkflow(wf.Id)
+	loaded, err := testEng.loadWorkflow(wf.Id)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tasks, err := getTasksForWorkflow(loaded)
+	tasks, err := testEng.getTasksForWorkflow(loaded)
 	if err != nil || len(tasks) != 1 {
 		t.Fatalf("tasks: %v %v", tasks, err)
 	}
@@ -180,7 +184,7 @@ func TestRunnerDefaultsAndExplicitOverride(t *testing.T) {
 func TestInvalidRetryPolicyRejected(t *testing.T) {
 	wf := model.Workflow{Name: "bad-policy", Class: workflowTestingClass, Tasks: []model.Task{{
 		Key: "a", Executor: flakyExec, Retry: &model.RetryPolicy{MaxAttempts: 0}}}}
-	if err := CreateWorkflow(&wf); err == nil || interlocutor.KindOf(err) != interlocutor.KindValidation {
+	if err := testEng.CreateWorkflow(&wf); err == nil || interlocutor.KindOf(err) != interlocutor.KindValidation {
 		t.Errorf("maxAttempts 0 should fail validation, got %v", err)
 	}
 }
@@ -195,7 +199,7 @@ func submitChain(t *testing.T, prefix string) (*model.Workflow, [3]string) {
 			Payload: flakyPayload{FailTimes: -1}, Retry: &model.RetryPolicy{MaxAttempts: 1}},
 		{Key: keys[2], Executor: flakyExec, DependsOn: []string{keys[1]}, Payload: flakyPayload{}},
 	}}
-	if err := SubmitWorkflow(&wf); err != nil {
+	if err := testEng.SubmitWorkflow(&wf); err != nil {
 		t.Fatal(err)
 	}
 	waitForWorkflow(t, wf.Id)
@@ -204,11 +208,11 @@ func submitChain(t *testing.T, prefix string) (*model.Workflow, [3]string) {
 
 func statuses(t *testing.T, id uuid.UUID) map[string]model.Status {
 	t.Helper()
-	w, err := loadWorkflow(id)
+	w, err := testEng.loadWorkflow(id)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ts, err := getTasksForWorkflow(w)
+	ts, err := testEng.getTasksForWorkflow(w)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,12 +233,12 @@ func TestResumeKeepsSuccessesAndRerunsTheRest(t *testing.T) {
 	flakyHealed.Store(true)
 	defer flakyHealed.Store(false)
 
-	if _, err := ResumeWorkflow(wf.Id); err != nil {
+	if _, err := testEng.ResumeWorkflow(wf.Id); err != nil {
 		t.Fatal(err)
 	}
 	waitForWorkflow(t, wf.Id)
-	if w, _ := loadWorkflow(wf.Id); w.Status != model.StatusSucceeded {
-		t.Fatalf("after resume the workflow is %s: %s", w.Status, NewRunWorkflow(w).GetMessage())
+	if w, _ := testEng.loadWorkflow(wf.Id); w.Status != model.StatusSucceeded {
+		t.Fatalf("after resume the workflow is %s: %s", w.Status, testEng.NewRunWorkflow(w).GetMessage())
 	}
 	if flakyCount(k[0]) != 1 {
 		t.Errorf("succeeded task %s ran %d times; resume must not re-run it", k[0], flakyCount(k[0]))
@@ -243,7 +247,7 @@ func TestResumeKeepsSuccessesAndRerunsTheRest(t *testing.T) {
 		t.Errorf("failed task ran %d times (want 2), skipped task %d (want 1)", flakyCount(k[1]), flakyCount(k[2]))
 	}
 	// and a finished workflow can't be resumed
-	if _, err := ResumeWorkflow(wf.Id); interlocutor.KindOf(err) != interlocutor.KindConflict {
+	if _, err := testEng.ResumeWorkflow(wf.Id); interlocutor.KindOf(err) != interlocutor.KindConflict {
 		t.Errorf("resuming a Succeeded workflow should conflict, got %v", err)
 	}
 }
@@ -252,10 +256,10 @@ func TestResetRerunsEverything(t *testing.T) {
 	flakyHealed.Store(true)
 	defer flakyHealed.Store(false)
 	wf, k := submitChain(t, "reset")
-	if w, _ := loadWorkflow(wf.Id); w.Status != model.StatusSucceeded {
+	if w, _ := testEng.loadWorkflow(wf.Id); w.Status != model.StatusSucceeded {
 		t.Fatalf("workflow should have succeeded first: %s", w.Status)
 	}
-	out, err := ResetWorkflow(wf.Id)
+	out, err := testEng.ResetWorkflow(wf.Id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -263,7 +267,7 @@ func TestResetRerunsEverything(t *testing.T) {
 		t.Errorf("reset returned status %s", out.Status)
 	}
 	waitForWorkflow(t, wf.Id)
-	if w, _ := loadWorkflow(wf.Id); w.Status != model.StatusSucceeded {
+	if w, _ := testEng.loadWorkflow(wf.Id); w.Status != model.StatusSucceeded {
 		t.Fatalf("after reset the workflow is %s", w.Status)
 	}
 	for _, key := range k {
@@ -276,14 +280,14 @@ func TestResetRerunsEverything(t *testing.T) {
 func TestRestartRefusedWhileMonitorHoldsLease(t *testing.T) {
 	flakyHealed.Store(false)
 	wf, _ := submitChain(t, "leased")
-	if ok, err := claim(wf.Id, "some-monitor", time.Minute); err != nil || !ok {
+	if ok, err := testEng.claim(wf.Id, "some-monitor", time.Minute); err != nil || !ok {
 		t.Fatalf("could not take the lease for the test: %v %v", ok, err)
 	}
-	defer release(wf.Id, "some-monitor")
-	if _, err := ResetWorkflow(wf.Id); interlocutor.KindOf(err) != interlocutor.KindConflict {
+	defer testEng.release(wf.Id, "some-monitor")
+	if _, err := testEng.ResetWorkflow(wf.Id); interlocutor.KindOf(err) != interlocutor.KindConflict {
 		t.Errorf("reset of a workflow a monitor holds should conflict, got %v", err)
 	}
-	if _, err := ResumeWorkflow(uuid.New()); interlocutor.KindOf(err) != interlocutor.KindNotFound {
+	if _, err := testEng.ResumeWorkflow(uuid.New()); interlocutor.KindOf(err) != interlocutor.KindNotFound {
 		t.Errorf("resume of an unknown workflow should be not-found, got %v", err)
 	}
 }

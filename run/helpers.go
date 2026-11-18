@@ -13,22 +13,22 @@ import (
 	"gonum.org/v1/gonum/graph/topo"
 )
 
-func GetWorkflow(id uuid.UUID) (Workflow, error) {
-	if w, le := loadWorkflow(id); le != nil {
+func (eng *Engine) GetWorkflow(id uuid.UUID) (Workflow, error) {
+	if w, le := eng.loadWorkflow(id); le != nil {
 		return nil, fmt.Errorf("couldn't load workflow %s. %s", id, le.Error())
 	} else {
-		return &wkflImpl{Wkfl: w}, nil
+		return &wkflImpl{Wkfl: w, eng: eng}, nil
 	}
 }
 
-func CalculateExpectedWorkflowRuntime(wid uuid.UUID) time.Duration {
-	wkfl, we := loadWorkflow(wid)
+func (eng *Engine) CalculateExpectedWorkflowRuntime(wid uuid.UUID) time.Duration {
+	wkfl, we := eng.loadWorkflow(wid)
 	if we != nil {
 		log.Main.Error("Could not load workflow to calculate expected runtime",
 			log.D{"workflow": wid, "error": we.Error()})
 		return 0
 	}
-	tasks, te := getTasksForWorkflow(wkfl)
+	tasks, te := eng.getTasksForWorkflow(wkfl)
 	if te != nil {
 		log.Main.Error("Could not load workflow tasks to calculate expected runtime",
 			log.D{"workflow": wid, "error": te.Error()})
@@ -163,6 +163,6 @@ func RemoveWorkflowTask(wkfl *model.Workflow, taskKey string) error {
 
 // GetTask loads a task by id.
 // LoadWorkflow returns the stored workflow record.
-func LoadWorkflow(id uuid.UUID) (*model.Workflow, error) { return loadWorkflow(id) }
+func (eng *Engine) LoadWorkflow(id uuid.UUID) (*model.Workflow, error) { return eng.loadWorkflow(id) }
 
-func GetTask(id uuid.UUID) (*model.Task, error) { return loadTask(id) }
+func (eng *Engine) GetTask(id uuid.UUID) (*model.Task, error) { return eng.loadTask(id) }

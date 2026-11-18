@@ -1,6 +1,7 @@
 package run
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -38,7 +39,7 @@ func init() { RegisterTaskRunner(gatedWaitExec, &gatedWaitRunner{}) }
 // SubmitWorkflow returns.
 func waitCache(id string) bool {
 	for i := 0; i < 200; i++ {
-		if theDefaultMonitor().hasCache(id) {
+		if testEng.defaultMonitor().hasCache(id) {
 			return true
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -51,7 +52,7 @@ func waitCache(id string) bool {
 // moment after the workflow reports itself finished.
 func waitNoCache(id string) bool {
 	for i := 0; i < 200; i++ {
-		if !theDefaultMonitor().hasCache(id) {
+		if !testEng.defaultMonitor().hasCache(id) {
 			return true
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -343,22 +344,22 @@ func TestDependentWorkflow(t *testing.T) {
 				Executor:  copyTaskDataToWkflExec,
 				DependsOn: []string{copyKey, retryKey, otherSetDataKey}}}}
 
-	if e := SubmitWorkflow(&depsWkfl); e != nil {
+	if e := testEng.SubmitWorkflow(&depsWkfl); e != nil {
 		t.Error(e)
 	} else {
 		waitForWorkflow(t, depsWkfl.Id)
 	}
 
-	if loaded, e := loadWorkflow(depsWkfl.Id); e != nil {
+	if loaded, e := testEng.loadWorkflow(depsWkfl.Id); e != nil {
 		t.Error(e)
 	} else {
 		if loaded.Status != model.StatusSucceeded {
 			t.Errorf("Workflow %s status was %s. %s",
 				loaded.Name,
 				loaded.Status,
-				NewRunWorkflow(loaded).GetMessage())
+				testEng.NewRunWorkflow(loaded).GetMessage())
 		}
-		impl := NewRunWorkflow(loaded)
+		impl := testEng.NewRunWorkflow(loaded)
 		tasks, te := getWorkflowTasks(loaded, false)
 		if te != nil {
 			t.Error(te)
@@ -432,19 +433,19 @@ func TestFailingWorkflow(t *testing.T) {
 					Data: model.DataMap{
 						dontSetKey: dontSetVal}}}}}
 
-	if e := SubmitWorkflow(&failWkfl); e != nil {
+	if e := testEng.SubmitWorkflow(&failWkfl); e != nil {
 		t.Error(e)
 	} else {
 		waitForWorkflow(t, failWkfl.Id)
 	}
-	if loaded, e := loadWorkflow(failWkfl.Id); e != nil {
+	if loaded, e := testEng.loadWorkflow(failWkfl.Id); e != nil {
 		t.Error(e)
 	} else {
 		if loaded.Status != model.StatusHardFailed {
 			t.Errorf("Workflow %s status was %s. %s. It should have failed.",
 				loaded.Name,
 				loaded.Status,
-				NewRunWorkflow(loaded).GetMessage())
+				testEng.NewRunWorkflow(loaded).GetMessage())
 		}
 		tasks, te := getWorkflowTasks(loaded, true)
 		if te != nil {
@@ -488,6 +489,9 @@ func TestFailingWorkflow(t *testing.T) {
 	}
 }
 
+// testEng is the engine every test in this package uses (see TestMain).
+var testEng *Engine
+
 func TestMain(m *testing.M) {
 	// tests call local httptest servers; the allowlist itself is tested in allowlist_test.go
 	os.Setenv(AllowedHostsEnv, "*")
@@ -501,13 +505,9 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	defer s.Close()
-	Init(s)
-
-	pollInterval = time.Millisecond
-	go MonitorWorkflows(workflowTestingClass)
-	//I had to add a tiny sleep
-	//so that this thread initialized before I started submitting
-	time.Sleep(time.Millisecond)
+	testEng = NewEngine(s)
+	testEng.PollInterval = time.Millisecond
+	installRetrySleep(testEng)
 	//add our test task runners
 	type runnerTuple struct {
 		e model.TaskExecutor
@@ -522,7 +522,12 @@ func TestMain(m *testing.M) {
 		{e: retryTaskExec, r: &retryer{}},
 	}
 	for _, t := range tuples {
-		RegisterTaskRunner(t.e, t.r)
+		testEng.RegisterTaskRunner(t.e, t.r)
+	}
+	go testEng.RunMonitor(context.Background(), workflowTestingClass)
+	//wait for the monitor to come up before we start submitting
+	for i := 0; i < 400 && testEng.defaultMonitor() == nil; i++ {
+		time.Sleep(5 * time.Millisecond)
 	}
 	code := m.Run()
 	s.Close()
@@ -563,12 +568,12 @@ func TestMonitorWorkflow(t *testing.T) {
 				Tags:     map[string]string{"id": "This is a task that waits"},
 			},
 		}}
-	if e := SubmitWorkflow(&aWkfl); e != nil {
+	if e := testEng.SubmitWorkflow(&aWkfl); e != nil {
 		t.Error(e)
 	} else {
 		waitForWorkflow(t, aWkfl.Id)
 	}
-	if loaded, e := loadWorkflow(aWkfl.Id); e != nil {
+	if loaded, e := testEng.loadWorkflow(aWkfl.Id); e != nil {
 		t.Error(e)
 	} else {
 		if loaded.Status != model.StatusSucceeded {
@@ -576,7 +581,7 @@ func TestMonitorWorkflow(t *testing.T) {
 				loaded.Name,
 				loaded.Status,
 				model.StatusSucceeded,
-				NewRunWorkflow(loaded).GetMessage())
+				testEng.NewRunWorkflow(loaded).GetMessage())
 		}
 		//make sure we're not currently monitoring this workflow. We shouldn't be
 		if !waitNoCache(loaded.Id.String()) {
@@ -587,7 +592,7 @@ func TestMonitorWorkflow(t *testing.T) {
 		}
 
 		//make sure all the tasks succeeded
-		if tasks, e := NewRunWorkflow(loaded).WorkflowTasks(); e != nil {
+		if tasks, e := testEng.NewRunWorkflow(loaded).WorkflowTasks(); e != nil {
 			t.Error(e)
 		} else {
 			for _, task := range tasks {
@@ -602,9 +607,9 @@ func TestMonitorWorkflow(t *testing.T) {
 
 		//update the status to running and let it get picked up again
 		loaded.Status = model.StatusRunning
-		if e := SaveWorkflow(loaded); e != nil {
+		if e := testEng.SaveWorkflow(loaded); e != nil {
 			t.Error(e)
-		} else if rl, rle := loadWorkflow(aWkfl.Id); rle != nil {
+		} else if rl, rle := testEng.loadWorkflow(aWkfl.Id); rle != nil {
 			t.Error(rle)
 		} else if rl.Status != model.StatusRunning {
 			t.Errorf("We didn't save the workflow's status. It's %s",
@@ -615,14 +620,14 @@ func TestMonitorWorkflow(t *testing.T) {
 	}
 
 	//it should have been picked up and re-run
-	if loaded, e := loadWorkflow(aWkfl.Id); e != nil {
+	if loaded, e := testEng.loadWorkflow(aWkfl.Id); e != nil {
 		t.Error(e)
 	} else if loaded.Status != model.StatusSucceeded {
 		t.Errorf("After re-submit, workflow %s status was %s, not %s. %s",
 			loaded.Name,
 			loaded.Status,
 			model.StatusSucceeded,
-			NewRunWorkflow(loaded).GetMessage())
+			testEng.NewRunWorkflow(loaded).GetMessage())
 	}
 	testWorkflowTime(&aWkfl, t)
 }
@@ -652,11 +657,11 @@ func TestSimpleWorkflow(t *testing.T) {
 				Payload: testTaskPayload{
 					Data: model.DataMap{keySetByTask: valueSetByTask}}}}}
 
-	if e := SubmitWorkflow(&nodeps); e != nil {
+	if e := testEng.SubmitWorkflow(&nodeps); e != nil {
 		t.Error(e)
 	} else {
 		//there should be an available workflow now
-		if w, e := getAvailableWorkflows(workflowTestingClass); e != nil {
+		if w, e := testEng.getAvailableWorkflows(workflowTestingClass); e != nil {
 			t.Error(e)
 		} else if len(w) == 0 {
 			t.Errorf("There should be an available workflow, but there, like wasn't")
@@ -668,7 +673,7 @@ func TestSimpleWorkflow(t *testing.T) {
 
 		close(taskGate) //the gated task, and so the workflow, may now finish
 		waitForWorkflow(t, nodeps.Id)
-		if loaded, e := loadWorkflow(nodeps.Id); e != nil {
+		if loaded, e := testEng.loadWorkflow(nodeps.Id); e != nil {
 			t.Error(e)
 		} else {
 			//we should no longer be monitoring
@@ -676,7 +681,7 @@ func TestSimpleWorkflow(t *testing.T) {
 				t.Errorf("Workflow %s should be removed from the monitor cache, but it's still there",
 					loaded.Id)
 			}
-			impl := NewRunWorkflow(loaded)
+			impl := testEng.NewRunWorkflow(loaded)
 			if impl.CreateDate().IsZero() {
 				t.Errorf("Create Date for workflow should have been set when it was saved")
 			}
@@ -684,7 +689,7 @@ func TestSimpleWorkflow(t *testing.T) {
 				t.Errorf("Workflow %s status was %s. %s",
 					loaded.Name,
 					loaded.Status,
-					NewRunWorkflow(loaded).GetMessage())
+					testEng.NewRunWorkflow(loaded).GetMessage())
 			}
 			tasks, te := getWorkflowTasks(loaded, false)
 			if te != nil {
@@ -727,7 +732,7 @@ func TestSimpleWorkflow(t *testing.T) {
 
 func getWorkflowTasks(wkfl *model.Workflow, hasProc bool) (map[string]WorkflowTask, error) {
 	m := map[string]WorkflowTask{}
-	tasks, e := NewRunWorkflow(wkfl).WorkflowTasks()
+	tasks, e := testEng.NewRunWorkflow(wkfl).WorkflowTasks()
 	if e != nil {
 		return nil, e
 	}
@@ -756,7 +761,7 @@ func waitTask(task WorkflowTask) (*testTaskPayload, error) {
 }
 
 func testWorkflowTime(w *model.Workflow, t *testing.T) {
-	wft := CalculateExpectedWorkflowRuntime(w.Id)
+	wft := testEng.CalculateExpectedWorkflowRuntime(w.Id)
 	expTime := expectedWorkflowTimes[w.Name]
 	if wft != expTime {
 		t.Errorf("Expected workflow runtime of %s was %d minutes (I thought it should be %d)",
@@ -795,7 +800,7 @@ func testWorkflowTime(w *model.Workflow, t *testing.T) {
 func waitForWorkflow(t *testing.T, wkflId uuid.UUID) {
 	timeout := time.After(5 * time.Second)
 	for {
-		if w, e := GetWorkflow(wkflId); e != nil {
+		if w, e := testEng.GetWorkflow(wkflId); e != nil {
 			t.Errorf("Couldn't load workflow to check for completion: %s", e.Error())
 			return
 		} else if w.Finished() {

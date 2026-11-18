@@ -16,7 +16,6 @@ import (
 	"github.com/aifimmunology/go-interlocutor"
 	"github.com/aifimmunology/go-workflow-service/model"
 	"github.com/aifimmunology/go-workflow-service/run"
-	"github.com/aifimmunology/go-workflow-service/store"
 )
 
 // Paths of the CRUD resources, relative to the router root.
@@ -37,23 +36,24 @@ func resource[T any](path string, s interlocutor.Store[T]) *interlocutor.Resourc
 		SkipAuthorize()   // see the package comment
 }
 
-// NewRouter returns the CRUD router plus the diagram UI.
-//
-// It also points the run engine at s (the /full, /events and /logs routes read
-// through it). The engine holds one global store, so use one set of stores per
-// process until that state moves into an Engine value.
-func NewRouter(s *store.Stores) *interlocutor.Router {
-	run.Init(s)
+// api holds what the handlers share.
+type api struct{ eng *run.Engine }
+
+// NewRouter returns the CRUD router plus the diagram UI, serving the engine's
+// stores and using the engine to create, read and restart workflows.
+func NewRouter(e *run.Engine) *interlocutor.Router {
+	s := e.Stores()
+	a := &api{eng: e}
 	rt := interlocutor.NewRouter(interlocutor.WithAPIInfo("go-workflow-service", "0.1.0"))
-	rt.Mount(resource[model.Workflow](WorkflowPath, workflowStore{s.Workflows}).
+	rt.Mount(resource[model.Workflow](WorkflowPath, workflowStore{s.Workflows, e}).
 		Postprocess(hideInternals).
-		Handle("GET /{id}/full", workflowFull).
-		Handle("GET /{id}/events", workflowEvents).
-		Handle("POST /submit", workflowSubmit).
-		Handle("POST /{id}/resume", workflowRestart(run.ResumeWorkflow)).
-		Handle("POST /{id}/reset", workflowRestart(run.ResetWorkflow)))
-	rt.Mount(resource[model.Task](TaskPath, taskStore{s.Tasks}).
-		Handle("GET /{id}/logs", taskLogs))
+		Handle("GET /{id}/full", a.workflowFull).
+		Handle("GET /{id}/events", a.workflowEvents).
+		Handle("POST /submit", a.workflowSubmit).
+		Handle("POST /{id}/resume", a.workflowRestart(e.ResumeWorkflow)).
+		Handle("POST /{id}/reset", a.workflowRestart(e.ResetWorkflow)))
+	rt.Mount(resource[model.Task](TaskPath, taskStore{s.Tasks, e}).
+		Handle("GET /{id}/logs", a.taskLogs))
 	rt.Mount(resource[model.Data](DataPath, s.Data))
 	rt.HandleFunc("GET /ui/{$}", page("workflow.html", nil))
 	rt.HandleFunc("GET /ui/flow/{id}", func(w http.ResponseWriter, r *http.Request) {

@@ -1,6 +1,7 @@
 package server_test
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -32,9 +33,11 @@ func TestWorkflowRunsEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	run.Init(s)
-	go run.MonitorWorkflows("e2e")
-	h := api.NewRouter(s)
+	eng := run.NewEngine(s)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go eng.RunMonitor(ctx, "e2e")
+	h := api.NewRouter(eng)
 
 	wf := model.Workflow{Name: "e2e", Class: "e2e", Tasks: []model.Task{{
 		Key: "call", Executor: model.HTTPExecutor, TimeoutMinutes: 1,
@@ -42,7 +45,7 @@ func TestWorkflowRunsEndToEnd(t *testing.T) {
 			"url":     upstream.URL,
 			"headers": map[string]string{"Authorization": "Bearer $WORKFLOW_SECRET_TOKEN"},
 		}}}}
-	if err := run.SubmitWorkflow(&wf); err != nil {
+	if err := eng.SubmitWorkflow(&wf); err != nil {
 		t.Fatal(err)
 	}
 
@@ -88,9 +91,11 @@ func TestRESTCreateWakesIdleMonitor(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	run.Init(s)
-	go run.MonitorWorkflows("wake")
-	h := api.NewRouter(s)
+	eng := run.NewEngine(s)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go eng.RunMonitor(ctx, "wake")
+	h := api.NewRouter(eng)
 	time.Sleep(300 * time.Millisecond) // let the monitor finish its first (empty) pass and go to sleep
 
 	body := `{"name":"wake","class":"wake","tasks":[{"key":"call","executor":"HTTP","timeoutMinutes":1,"payload":{"url":"` + upstream.URL + `"}}]}`

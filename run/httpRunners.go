@@ -75,7 +75,9 @@ type HttpTaskPayload struct {
 	URL            string `json:"url" yaml:"url"`
 	Body           any    `json:"body,omitempty" yaml:"body,omitempty"`
 	ExpectedStatus int    `json:"expectedStatus" yaml:"expectedStatus"`
-	Retries        int    `json:"retries" yaml:"retries"`
+	// Retries is how many times a failed request is repeated (with backoff)
+	// before the task fails. Default 0: one request, no retries.
+	Retries int `json:"retries" yaml:"retries"`
 	// Headers are added to the request. Values may reference service
 	// secrets as $WORKFLOW_SECRET_NAME (without braces: ${...} is the YAML
 	// template syntax); no other variables are expanded.
@@ -105,14 +107,8 @@ func (h *HttpTaskPayload) GetRequest() (*http.Request, error) {
 }
 
 func (h *HttpTaskPayload) Validate() error {
-	if e := validateURL(h.URL); e != nil {
-		return e
-	}
-	if h.Retries == 0 {
-		h.Retries = defaultRetries
-	}
-
-	return nil
+	// no default for Retries: an HTTP task does not retry unless it says to
+	return validateURL(h.URL)
 }
 
 type httpPollerTaskRunner struct {
@@ -318,9 +314,9 @@ func (h *httpTaskRunner) Name() string {
 }
 
 func (httpTaskRunner) CanRetry() bool {
-	// The runner already retries each request itself (the payload's
-	// retries, with backoff), so the engine adds no further attempts unless
-	// the task sets its own retry policy.
+	// An HTTP task makes one request unless it asks for more, either with the
+	// payload's `retries` (which repeat the request inside one attempt) or a
+	// `retry` policy on the task (which repeats the whole task).
 	return false
 }
 

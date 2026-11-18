@@ -197,14 +197,14 @@ func ReplaceTemplateVarsOptimized(
 
 // SubmitWorkflowFromYaml reads a workflow definition from YAML,
 // resolves variables, and submits it
-func SubmitWorkflowFromYaml(yamlPath string, templateVars map[string]any) (*workflow.Workflow, error) {
+func (eng *Engine) SubmitWorkflowFromYaml(yamlPath string, templateVars map[string]any) (*workflow.Workflow, error) {
 	//Two step process:
 	//Parse yaml with function above
 	//Send it to SubmitWorkflow
 	//Profit
 	if wf, pe := ParseWorkflowFromYaml(yamlPath, templateVars); pe != nil {
 		return nil, pe
-	} else if we := SubmitWorkflow(wf); we != nil {
+	} else if we := eng.SubmitWorkflow(wf); we != nil {
 		return nil, we
 	} else {
 		return wf, nil
@@ -289,7 +289,7 @@ func updateTemplateVars(workflow Workflow, currentTaskKey string) error {
 	}
 	if we := yaml.Unmarshal(wbytes, &wm); we != nil {
 		return fmt.Errorf("Unable to unmarshal workflow after var substitution. %s", we.Error())
-	} else if newWkfl, rwe := reassembleWorkflowFromMap(wm); rwe != nil {
+	} else if newWkfl, rwe := reassembleWorkflowFromMap(workflowEngine(workflow), wm); rwe != nil {
 		return rwe
 	} else if tasks, e := newWkfl.WorkflowTasks(); e != nil {
 		return fmt.Errorf("Unable to get workflow tasks after var substitution. %s", e.Error())
@@ -371,11 +371,11 @@ func getWorkflowMap(workflow Workflow) (map[string]any, error) {
 	return wkflmap, nil
 }
 
-func reassembleWorkflowFromMap(wm map[string]any) (Workflow, error) {
+func reassembleWorkflowFromMap(eng *Engine, wm map[string]any) (Workflow, error) {
 	//this is basically the reverse of getWorkflowMap,
 	//we also want to make sure to move workflow.data back to workflow output
 	//and task.data back to task output
-	wkfl := wkflImpl{}
+	wkfl := wkflImpl{eng: eng}
 	wdata := workflow.Data{}
 	wkflmap := map[string]any{}
 	if inner, has := wm["workflow"]; !has {
@@ -405,7 +405,7 @@ func reassembleWorkflowFromMap(wm map[string]any) (Workflow, error) {
 	} else {
 		tasks := []WorkflowTask{}
 		for _, t := range tlist {
-			task := workflowTaskImpl{}
+			task := workflowTaskImpl{eng: eng}
 			tm := workflow.Task{}
 			tdata := workflow.Data{}
 			if datamap, hasd := t["data"]; hasd {

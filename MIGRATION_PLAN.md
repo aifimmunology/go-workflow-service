@@ -12,10 +12,12 @@
 GoLambda / GithubLambda / CloudRun / CloudBuild / Hera executors, Argo "lambda" templates, GCP log fetching, process/trace/IDE helpers, the Mongo data migration.
 
 ## Remaining
-1. **Authentication**: deliberately absent (anonymous + skip-authorize, documented in README). Decide whether to ship a reference Authenticate/Authorize.
-2. ~~Multiple monitors~~ done: per-workflow leases (`run/lease.go`), fenced writes, tests incl. two-monitor exactly-once and takeover. Not yet verified against Postgres or MongoDB (only SQLite); lease times are compared as UTC.
-3. **Package-level state in `run`** (`Init`, `MonitorId`, run cache, `Notifier`): fold into an `Engine` struct so tests and embedders can have several.
-4. **Monitor shutdown**: `MonitorWorkflows` has no stop; wire it to the server context.
-5. **Tag go-interlocutor** and drop the `replace` directives; then Dockerfile can build from the repo alone.
-6. **CI**, golden-path docs for YAML (executors, templating, retries), and tests for `HTTPPoller` against the SQLite store.
-7. **Retention**: nothing deletes finished workflows, tasks or data.
+1. **Authentication**: deliberately absent (anonymous + skip-authorize, documented in README); the service listens on loopback unless `WORKFLOW_LISTEN` says otherwise. Whether to ship a reference Authenticate/Authorize is undecided.
+2. Leases are verified on SQLite only (not Postgres or MongoDB); lease times are compared as UTC.
+3. **Publishing**: tag a new root version (the contrib modules pin v0.0.1, which predates much of this), then tag `contrib/argo` and `contrib/mongo` (see RELEASING.md). CI is written but fails until go-interlocutor is public (see the note in `.github/workflows/ci.yml`).
+4. **Retention**: nothing deletes finished workflows, tasks or data.
+5. Task writes are not fenced by the lease (workflow writes are), so a task can run twice after a monitor stops; tasks should be idempotent.
+6. Deferred on purpose: `forEach` fan-out (sub-workflows whose number depends on run-time data).
+
+## Done since
+Per-workflow leases and multiple monitors; REST submit with rollback; YAML submission and inline sub-workflows; per-task retry policy, manual resume/reset; `Engine` replaces package-level state; monitors release their leases on shutdown; HTTP tasks do not retry unless asked; loopback-only default listener; host allowlist that fails closed; Argo restricted to installed WorkflowTemplates and off by default.

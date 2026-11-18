@@ -63,14 +63,14 @@ func TestReplaceTemplateVars(t *testing.T) {
 func TestRuntimeVarReplacement(t *testing.T) {
 	final_summary := "In summary: stoat"
 	base_val := "Surprisingly, stoat"
-	if wkfl, we := SubmitWorkflowFromYaml("../yaml/complex.yaml", map[string]any{
+	if wkfl, we := testEng.SubmitWorkflowFromYaml("../yaml/complex.yaml", map[string]any{
 		"base_val": base_val,
 		"user": map[string]any{
 			"name": "stoat",
 			"id":   "stoat1",
 		}}); we != nil {
 		t.Error(we)
-	} else if loaded, e := GetWorkflow(wkfl.Id); e != nil {
+	} else if loaded, e := testEng.GetWorkflow(wkfl.Id); e != nil {
 		t.Error(e)
 	} else if tasks, te := loaded.WorkflowTasks(); te != nil {
 		t.Error(te)
@@ -128,7 +128,7 @@ func TestRuntimeVarReplacement(t *testing.T) {
 }
 
 func TestSubmitWorkflowFromYaml_HTTP(t *testing.T) {
-	w, err := SubmitWorkflowFromYaml("../yaml/http.yaml", map[string]any{"hook_name": "demo"})
+	w, err := testEng.SubmitWorkflowFromYaml("../yaml/http.yaml", map[string]any{"hook_name": "demo"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +138,7 @@ func TestSubmitWorkflowFromYaml_HTTP(t *testing.T) {
 	if w.Status != workflow.StatusPaused {
 		t.Errorf("status %s, expected %s", w.Status, workflow.StatusPaused)
 	}
-	tasks, te := getTasksForWorkflow(w)
+	tasks, te := testEng.getTasksForWorkflow(w)
 	if te != nil {
 		t.Fatal(te)
 	}
@@ -146,7 +146,7 @@ func TestSubmitWorkflowFromYaml_HTTP(t *testing.T) {
 		t.Fatalf("unexpected tasks: %+v", tasks)
 	}
 	payload := HttpTaskPayload{}
-	if e := NewWorkflowTask(&tasks[0]).LoadConfig(&payload); e != nil {
+	if e := testEng.NewWorkflowTask(&tasks[0]).LoadConfig(&payload); e != nil {
 		t.Fatal(e)
 	}
 	if payload.URL != "https://example.com/hooks/demo" {
@@ -156,7 +156,7 @@ func TestSubmitWorkflowFromYaml_HTTP(t *testing.T) {
 	if payload.Headers["Authorization"] != "Bearer $WORKFLOW_SECRET_EXAMPLE_TOKEN" {
 		t.Errorf("secret reference was rewritten: %v", payload.Headers)
 	}
-	if theDefaultMonitor().hasCache(w.Id.String()) {
+	if testEng.defaultMonitor().hasCache(w.Id.String()) {
 		t.Errorf("paused workflow should not be in the running cache")
 	}
 }

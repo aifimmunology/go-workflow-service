@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/aifimmunology/go-workflow-service/api"
+	"github.com/aifimmunology/go-workflow-service/run"
 	"github.com/aifimmunology/go-workflow-service/store"
 	"github.com/google/uuid"
 )
@@ -31,7 +32,7 @@ func newStores(t *testing.T) *store.Stores {
 }
 
 func TestRoundTrip(t *testing.T) {
-	h := api.NewRouter(newStores(t))
+	h := api.NewRouter(run.NewEngine(newStores(t)))
 
 	// task validation
 	if w := do(t, h, "POST", "/task", "", `{}`); w.Code != 400 && w.Code != 422 {
@@ -83,7 +84,7 @@ func TestRoundTrip(t *testing.T) {
 }
 
 func TestUI(t *testing.T) {
-	h := api.NewRouter(newStores(t))
+	h := api.NewRouter(run.NewEngine(newStores(t)))
 	id := uuid.New().String()
 	if w := do(t, h, "GET", "/ui/", "", ""); w.Code != 200 || !strings.Contains(w.Body.String(), "/events") {
 		t.Fatalf("ui index: %d", w.Code)
@@ -99,7 +100,7 @@ func TestUI(t *testing.T) {
 
 func TestLeaseFieldsAreHiddenAndReadOnly(t *testing.T) {
 	st := newStores(t)
-	h := api.NewRouter(st)
+	h := api.NewRouter(run.NewEngine(st))
 	id := uuid.New().String()
 	// a client trying to pre-claim a workflow on create
 	w := do(t, h, "POST", "/workflow", "", `{"id":"`+id+`","name":"w","claimedBy":"me","leaseUntil":"2999-01-01T00:00:00Z"}`)

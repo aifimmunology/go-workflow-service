@@ -10,6 +10,7 @@ import (
 	"github.com/aifimmunology/go-interlocutor"
 	"github.com/aifimmunology/go-workflow-service/api"
 	"github.com/aifimmunology/go-workflow-service/model"
+	"github.com/aifimmunology/go-workflow-service/run"
 	"github.com/aifimmunology/go-workflow-service/store"
 )
 
@@ -31,7 +32,7 @@ func empty(t *testing.T, st *store.Stores) {
 
 func TestSubmitWorkflowWithTasksAndData(t *testing.T) {
 	st := newStores(t)
-	h := api.NewRouter(st)
+	h := api.NewRouter(run.NewEngine(st))
 	body := `{
 	  "name": "submitted", "class": "demo",
 	  "data": {"input": "x"},
@@ -97,7 +98,7 @@ func TestSubmitFailuresLeaveNothingBehind(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			st := newStores(t)
-			h := api.NewRouter(st)
+			h := api.NewRouter(run.NewEngine(st))
 			w := do(t, h, "POST", tc.path, "", tc.body)
 			if w.Code != tc.want {
 				t.Fatalf("got %d, want %d: %s", w.Code, tc.want, w.Body)
@@ -109,7 +110,7 @@ func TestSubmitFailuresLeaveNothingBehind(t *testing.T) {
 
 func TestFailedWorkflowCreateRollsBackTasks(t *testing.T) {
 	st := newStores(t)
-	h := api.NewRouter(st)
+	h := api.NewRouter(run.NewEngine(st))
 	id := "6d5c1c0e-0000-4000-8000-000000000001"
 	ok := `{"id":"` + id + `","name":"w","tasks":[{"key":"a","executor":"HTTP","data":{"x":1}}]}`
 	if w := do(t, h, "POST", "/workflow", "", ok); w.Code != 201 {
@@ -128,7 +129,7 @@ func TestFailedWorkflowCreateRollsBackTasks(t *testing.T) {
 
 func TestInlineTasksOnlyOnCreate(t *testing.T) {
 	st := newStores(t)
-	h := api.NewRouter(st)
+	h := api.NewRouter(run.NewEngine(st))
 	w := do(t, h, "POST", "/workflow", "", `{"id":"6d5c1c0e-0000-4000-8000-000000000002","name":"w"}`)
 	if w.Code != 201 {
 		t.Fatal(w.Body)
@@ -146,7 +147,7 @@ func TestInlineTasksOnlyOnCreate(t *testing.T) {
 
 func TestResumeAndResetEndpoints(t *testing.T) {
 	st := newStores(t)
-	h := api.NewRouter(st)
+	h := api.NewRouter(run.NewEngine(st))
 	body := `{"name":"r","tasks":[{"key":"a","executor":"HTTP","payload":{"url":"http://example.com"}}]}`
 	w := do(t, h, "POST", "/workflow", "", body)
 	var wf model.Workflow
@@ -213,7 +214,7 @@ tasks:
 
 func TestSubmitYAML(t *testing.T) {
 	st := newStores(t)
-	h := api.NewRouter(st)
+	h := api.NewRouter(run.NewEngine(st))
 
 	w := do(t, h, "POST", "/workflow/submit?var.sample=s1", "", sampleYAML)
 	if w.Code != http.StatusCreated {
@@ -238,7 +239,7 @@ func TestSubmitYAML(t *testing.T) {
 
 func TestSubmitYAMLRejectsBadDefinitions(t *testing.T) {
 	st := newStores(t)
-	h := api.NewRouter(st)
+	h := api.NewRouter(run.NewEngine(st))
 	for name, c := range map[string]struct{ path, body, want string }{
 		"missing variable":  {"/workflow/submit", sampleYAML, "template variables"},
 		"misspelt field":    {"/workflow/submit", "name: x\ntaks: []\n", "taks"},
@@ -260,7 +261,7 @@ func TestSubmitYAMLRejectsBadDefinitions(t *testing.T) {
 
 func TestSubmitYAMLDryRun(t *testing.T) {
 	st := newStores(t)
-	h := api.NewRouter(st)
+	h := api.NewRouter(run.NewEngine(st))
 	w := do(t, h, "POST", "/workflow/submit?dryRun=true&var.sample=s2", "", sampleYAML)
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"valid":true`) ||
 		!strings.Contains(w.Body.String(), "http://example.com/s2/inner") {

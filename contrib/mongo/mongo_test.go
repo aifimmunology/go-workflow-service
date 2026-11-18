@@ -9,6 +9,7 @@ import (
 
 	"github.com/aifimmunology/go-workflow-service/api"
 	wmongo "github.com/aifimmunology/go-workflow-service/contrib/mongo"
+	"github.com/aifimmunology/go-workflow-service/run"
 	"github.com/google/uuid"
 	"os"
 )
@@ -25,7 +26,7 @@ func TestUUIDRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	h := api.NewRouter(s)
+	h := api.NewRouter(run.NewEngine(s))
 	do := func(m, p, b string) *httptest.ResponseRecorder {
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequest(m, p, strings.NewReader(b)))

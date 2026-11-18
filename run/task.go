@@ -17,13 +17,18 @@ import (
 
 const WorkflowTaskDataClass string = "TaskOutputData"
 
-// taskRunnerMap holds the registered runners. Core registers HTTP, HTTPPoller
-// and Workflow; add others (e.g. from contrib/) with RegisterTaskRunner.
-var taskRunnerMap = map[model.TaskExecutor]reflect.Type{
-	model.HTTPExecutor:       reflect.TypeFor[*httpTaskRunner](),
-	model.HTTPPollerExecutor: reflect.TypeFor[*httpPollerTaskRunner](),
-	model.WorkflowExecutor:   reflect.TypeFor[*workflowEngineTaskRunner](),
-}
+// defaultRunners are the executors every new Engine starts with: the core ones,
+// plus whatever contrib packages register from their init (the way database
+// drivers register with database/sql). An Engine copies this when it is made;
+// use Engine.RegisterTaskRunner to add one to a single engine.
+var (
+	registryMu     sync.Mutex
+	defaultRunners = map[model.TaskExecutor]reflect.Type{
+		model.HTTPExecutor:       reflect.TypeFor[*httpTaskRunner](),
+		model.HTTPPollerExecutor: reflect.TypeFor[*httpPollerTaskRunner](),
+		model.WorkflowExecutor:   reflect.TypeFor[*workflowEngineTaskRunner](),
+	}
+)
 
 // The basis of a workflow task
 type WorkflowTask interface {
@@ -59,6 +64,8 @@ type WorkflowTask interface {
 type workflowTaskImpl struct {
 	Task *model.Task `json:"task"`
 	Data *model.Data `json:"data"`
+
+	eng *Engine // where this task is stored
 
 	monitorID string // for messages: which monitor ran this
 
@@ -177,7 +184,7 @@ func (t *workflowTaskImpl) outputLocked() model.DataMap {
 	if t.Data == nil {
 		if t.Task.OutputDataId == uuid.Nil {
 			t.Data = &model.Data{Class: WorkflowTaskDataClass, D: model.DataMap{}}
-		} else if d, e := loadData(t.Task.OutputDataId); e != nil {
+		} else if d, e := t.eng.loadData(t.Task.OutputDataId); e != nil {
 			log.Main.Error("Failed to load data for task.", log.D{"error": e.Error(), "task": t.Task.Id.String()})
 			t.Data = &model.Data{Class: WorkflowTaskDataClass, D: model.DataMap{}}
 		} else {
@@ -248,7 +255,7 @@ func (t *workflowTaskImpl) Runner() (TaskRunner, error) {
 	if exec == "" {
 		return nil, fmt.Errorf("task executor for %s was not set", key)
 	}
-	runner, e := getTaskRunner(task)
+	runner, e := t.eng.getTaskRunner(task)
 	if e != nil {
 		return nil, e
 	}
@@ -263,13 +270,13 @@ func (t *workflowTaskImpl) Save() {
 }
 
 func (t *workflowTaskImpl) saveLocked() {
-	if id, e := saveDataInternal(t.Task.OutputDataId, t.Data); e != nil {
+	if id, e := t.eng.saveDataInternal(t.Task.OutputDataId, t.Data); e != nil {
 		log.Main.Error("Failed to save task data",
 			log.D{"error": e.Error(), "task": t.Task.Id.String(), "key": t.Task.Key})
 	} else {
 		t.Task.OutputDataId = id
 	}
-	if e := SaveTask(t.Task); e != nil {
+	if e := t.eng.SaveTask(t.Task); e != nil {
 		log.Main.Error("Failed to save task", log.D{"error": e.Error(), "task": t.Task.Id, "key": t.Task.Key})
 	}
 }
@@ -349,22 +356,31 @@ func (t *workflowTaskImpl) Timeout() int {
 }
 
 func (t *workflowTaskImpl) reloadLocked() {
-	if tm, e := loadTask(t.Task.Id); e != nil {
+	if tm, e := t.eng.loadTask(t.Task.Id); e != nil {
 		log.Main.Error("Failed to reload task.", log.D{"error": e.Error(), "task": t.Task.Id, "key": t.Task.Key})
 	} else {
 		t.Task = tm
 	}
 }
 
-func NewWorkflowTask(task *model.Task) WorkflowTask {
-	return &workflowTaskImpl{Task: task}
+func (eng *Engine) NewWorkflowTask(task *model.Task) WorkflowTask {
+	return &workflowTaskImpl{Task: task, eng: eng}
 }
 
+// engine is how a task runner finds the engine its task belongs to.
+func (t *workflowTaskImpl) engine() *Engine { return t.eng }
+
+// RegisterTaskRunner makes an executor available to every Engine created after
+// this call. Contrib packages call it from init. To add one to a single engine,
+// use Engine.RegisterTaskRunner.
 func RegisterTaskRunner(exec model.TaskExecutor, runner TaskRunner) error {
-	if reflect.TypeOf(runner).Kind() != reflect.Ptr {
-		return fmt.Errorf("task runner %T must be a pointer type", runner)
+	t, err := runnerType(runner)
+	if err != nil {
+		return err
 	}
-	taskRunnerMap[exec] = reflect.TypeOf(runner)
+	registryMu.Lock()
+	defaultRunners[exec] = t
+	registryMu.Unlock()
 	return nil
 }
 

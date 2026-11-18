@@ -3,6 +3,7 @@ package run
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/aifimmunology/go-interlocutor"
@@ -23,10 +24,7 @@ import (
 //
 // A workflow's lease_until is never NULL (see model.Workflow.ValidateCreate):
 // unclaimed means "expired", so claiming is a plain "leaseUntil < now" test.
-var (
-	LeaseTTL       = 60 * time.Second
-	LeaseHeartbeat = 20 * time.Second
-)
+// (Both durations are Engine settings: LeaseTTL and LeaseHeartbeat.)
 
 // ErrLeaseLost means a fenced write found someone else holding the workflow.
 var ErrLeaseLost = errors.New("workflow lease lost")
@@ -34,9 +32,9 @@ var ErrLeaseLost = errors.New("workflow lease lost")
 func utcNow() time.Time { return time.Now().UTC() }
 
 // claim tries to take the lease on a workflow. It reports whether we now own it.
-func claim(id uuid.UUID, owner string, ttl time.Duration) (bool, error) {
+func (eng *Engine) claim(id uuid.UUID, owner string, ttl time.Duration) (bool, error) {
 	until := utcNow().Add(ttl)
-	_, err := db().Workflows.Update(context.Background(), id,
+	_, err := eng.stores.Workflows.Update(context.Background(), id,
 		interlocutor.Patch{"claimedBy": owner, "leaseUntil": until},
 		interlocutor.Filter{"leaseUntil": map[string]any{"$lt": utcNow()}})
 	switch {
@@ -50,16 +48,16 @@ func claim(id uuid.UUID, owner string, ttl time.Duration) (bool, error) {
 }
 
 // renew extends a lease we hold; ErrLeaseLost if we no longer hold it.
-func renew(id uuid.UUID, owner string, ttl time.Duration) error {
-	_, err := db().Workflows.Update(context.Background(), id,
+func (eng *Engine) renew(id uuid.UUID, owner string, ttl time.Duration) error {
+	_, err := eng.stores.Workflows.Update(context.Background(), id,
 		interlocutor.Patch{"leaseUntil": utcNow().Add(ttl)},
 		interlocutor.Filter{"claimedBy": owner})
 	return fenced(err)
 }
 
 // release gives up a lease we hold. Best effort: it expires on its own anyway.
-func release(id uuid.UUID, owner string) {
-	_, err := db().Workflows.Update(context.Background(), id,
+func (eng *Engine) release(id uuid.UUID, owner string) {
+	_, err := eng.stores.Workflows.Update(context.Background(), id,
 		interlocutor.Patch{"claimedBy": "", "leaseUntil": model.Epoch},
 		interlocutor.Filter{"claimedBy": owner})
 	if err = fenced(err); err != nil && !errors.Is(err, ErrLeaseLost) {
@@ -77,10 +75,16 @@ func fenced(err error) error {
 
 // holdLease renews w's lease in the background until the returned stop
 // function is called (which also releases it). If a renewal fails, w is
-// marked lost and no further tasks will be started for it.
+// marked lost and no further tasks will be started for it. The monitor keeps
+// track of what it holds so that shutdown can release it all at once.
 func (m *Monitor) holdLease(w *wkflImpl) (stop func()) {
 	id := w.Wkfl.Id
 	done := make(chan struct{})
+	var once sync.Once
+	stopRenew := func() { once.Do(func() { close(done) }) }
+	m.heldMu.Lock()
+	m.held[id] = &heldLease{w: w, stopRenew: stopRenew}
+	m.heldMu.Unlock()
 	go func() {
 		t := time.NewTicker(m.Heartbeat)
 		defer t.Stop()
@@ -89,7 +93,7 @@ func (m *Monitor) holdLease(w *wkflImpl) (stop func()) {
 			case <-done:
 				return
 			case <-t.C:
-				if err := renew(id, m.ID, m.LeaseTTL); err != nil {
+				if err := m.eng.renew(id, m.ID, m.LeaseTTL); err != nil {
 					log.Main.Error("could not renew workflow lease; abandoning workflow",
 						log.D{"workflow": id, "monitor": m.ID, "error": err.Error()})
 					w.lost.Store(true)
@@ -99,7 +103,10 @@ func (m *Monitor) holdLease(w *wkflImpl) (stop func()) {
 		}
 	}()
 	return func() {
-		close(done)
-		release(id, m.ID)
+		stopRenew()
+		m.heldMu.Lock()
+		delete(m.held, id)
+		m.heldMu.Unlock()
+		m.eng.release(id, m.ID)
 	}
 }

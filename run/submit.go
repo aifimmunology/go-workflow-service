@@ -8,9 +8,9 @@ import "github.com/aifimmunology/go-workflow-service/model"
 // While it runs the workflow is Paused, so no monitor will touch it. wf is
 // changed in the process (ids assigned, inline children replaced by
 // references), so keep a copy of the definition if you need it afterwards.
-func DryRunWorkflow(wf *model.Workflow) error {
-	tr := &tracker{}
+func (eng *Engine) DryRunWorkflow(wf *model.Workflow) error {
+	tr := &tracker{eng: eng}
 	defer tr.rollback()
 	wf.Status = model.StatusPaused
-	return saveWorkflowIn(wf, "", true, tr)
+	return eng.saveWorkflowIn(wf, "", true, tr)
 }

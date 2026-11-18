@@ -1,7 +1,10 @@
 package run
 
 import (
+	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -27,23 +30,67 @@ type Monitor struct {
 	LeaseTTL  time.Duration
 	Heartbeat time.Duration
 
+	eng      *Engine
 	cache    map[string]struct{}
 	cacheMu  sync.Mutex
 	finished chan Workflow
 	wake     chan struct{} // nudges the poll loop to look now
+
+	done     chan struct{} // closed when the monitor shuts down
+	doneOnce sync.Once
+	held     map[uuid.UUID]*heldLease // workflows whose lease this monitor is renewing
+	heldMu   sync.Mutex
+}
+
+// heldLease is a lease a monitor is keeping alive for a running workflow.
+type heldLease struct {
+	w         *wkflImpl
+	stopRenew func()
 }
 
 // NewMonitor creates a monitor; call Run to start it.
-func NewMonitor(class string) *Monitor {
+func (eng *Engine) NewMonitor(class string) *Monitor {
 	return &Monitor{
 		ID:        fmt.Sprintf("%s-%s", class, uuid.NewString()[:8]),
 		Class:     class,
-		LeaseTTL:  LeaseTTL,
-		Heartbeat: LeaseHeartbeat,
+		LeaseTTL:  eng.LeaseTTL,
+		Heartbeat: eng.LeaseHeartbeat,
+		eng:       eng,
 		cache:     map[string]struct{}{},
 		finished:  make(chan Workflow),
 		wake:      make(chan struct{}, 1),
+		done:      make(chan struct{}),
+		held:      map[uuid.UUID]*heldLease{},
 	}
+}
+
+// RunMonitor runs a monitor for class ("" = all classes) until ctx is
+// cancelled. See Monitor.Run.
+func (eng *Engine) RunMonitor(ctx context.Context, class string) {
+	eng.NewMonitor(class).Run(ctx)
+}
+
+func (eng *Engine) addMonitor(m *Monitor) {
+	eng.monMu.Lock()
+	defer eng.monMu.Unlock()
+	eng.monitors = append(eng.monitors, m)
+}
+
+func (eng *Engine) removeMonitor(m *Monitor) {
+	eng.monMu.Lock()
+	defer eng.monMu.Unlock()
+	eng.monitors = slices.DeleteFunc(eng.monitors, func(x *Monitor) bool { return x == m })
+}
+
+// defaultMonitor is the monitor SubmitWorkflow hands new workflows to: the
+// most recently started one still running.
+func (eng *Engine) defaultMonitor() *Monitor {
+	eng.monMu.Lock()
+	defer eng.monMu.Unlock()
+	if len(eng.monitors) == 0 {
+		return nil
+	}
+	return eng.monitors[len(eng.monitors)-1]
 }
 
 // Wake makes the monitor look for runnable workflows now and resets its idle
@@ -55,31 +102,16 @@ func (m *Monitor) Wake() {
 	}
 }
 
-// WakeMonitors wakes the default monitor, if this process runs one. Call it
-// after creating or changing a workflow so it is picked up promptly.
-func WakeMonitors() {
-	if m := theDefaultMonitor(); m != nil {
+// WakeMonitors wakes the engine's running monitors. Call it after creating or
+// changing a workflow so it is picked up promptly.
+func (eng *Engine) WakeMonitors() {
+	eng.monMu.Lock()
+	ms := slices.Clone(eng.monitors)
+	eng.monMu.Unlock()
+	for _, m := range ms {
 		m.Wake()
 	}
 }
-
-// defaultMonitor is the monitor SubmitWorkflow hands new workflows to, set by
-// MonitorWorkflows.
-var (
-	defaultMonitor   *Monitor
-	defaultMonitorMu sync.Mutex
-)
-
-func theDefaultMonitor() *Monitor {
-	defaultMonitorMu.Lock()
-	defer defaultMonitorMu.Unlock()
-	return defaultMonitor
-}
-
-var pollInterval = time.Duration(10) * time.Second
-
-// retrySleep waits out a retry backoff; tests replace it.
-var retrySleep = time.Sleep
 
 type taskDone struct {
 	key     string
@@ -89,29 +121,35 @@ type taskDone struct {
 
 type taskMode string
 
-// MonitorWorkflows runs a monitor for class ("" = all classes) and registers
-// it as the default monitor. It never returns.
-func MonitorWorkflows(class string) {
-	m := NewMonitor(class)
-	defaultMonitorMu.Lock()
-	defaultMonitor = m
-	defaultMonitorMu.Unlock()
-	m.Run()
-}
-
-// Run polls for runnable workflows forever.
-func (m *Monitor) Run() {
+// Run polls for runnable workflows until ctx is cancelled.
+//
+// On cancellation the monitor stops taking work and lets go of every lease it
+// holds right away, so another monitor can resume those workflows at once
+// instead of waiting for the leases to expire. Tasks that were in flight keep
+// running until the process exits, but the workflows are abandoned: no further
+// tasks are started for them and the engine's writes to them are refused
+// (they are fenced on the lease). The next monitor finds them still Running and
+// re-monitors their running tasks, so tasks should be idempotent.
+func (m *Monitor) Run(ctx context.Context) {
 	class := m.Class
 	log.Main.Info("Workflow monitor starting",
 		log.D{"class": class, "identifier": m.ID})
+	m.eng.addMonitor(m)
+	defer m.eng.removeMonitor(m)
+	defer m.shutdown()
 
+	pollInterval := m.eng.PollInterval
 	max := time.Duration(5) * time.Minute
 	backoff := pollInterval
 	chirp := time.NewTicker(5 * time.Minute)
+	defer chirp.Stop()
 	start := time.Now()
 	go m.workflowFinishedMonitor()
 
 	for {
+		if ctx.Err() != nil {
+			return
+		}
 		select {
 		case <-chirp.C:
 			log.Main.Info("Workflow monitor heartbeat",
@@ -122,7 +160,7 @@ func (m *Monitor) Run() {
 			//do not chirp right now
 		}
 
-		if workflows, e := getAvailableWorkflows(class); e != nil {
+		if workflows, e := m.eng.getAvailableWorkflows(class); e != nil {
 			log.Main.Error("Failed to load workflows",
 				log.D{"error": e.Error()})
 			if backoff < max {
@@ -146,6 +184,8 @@ func (m *Monitor) Run() {
 			}
 		}
 		select {
+		case <-ctx.Done():
+			return
 		case <-time.After(backoff):
 		case <-m.wake:
 			backoff = pollInterval
@@ -153,20 +193,48 @@ func (m *Monitor) Run() {
 	}
 }
 
+// shutdown abandons the workflows this monitor is running and releases their
+// leases.
+func (m *Monitor) shutdown() {
+	m.doneOnce.Do(func() { close(m.done) })
+	m.heldMu.Lock()
+	held := maps.Clone(m.held)
+	m.heldMu.Unlock()
+	for id, h := range held {
+		h.stopRenew()
+		h.w.lost.Store(true) // start no more tasks; touch nothing
+		m.eng.release(id, m.ID)
+	}
+	log.Main.Info("Workflow monitor stopped",
+		log.D{"identifier": m.ID, "leasesReleased": len(held)})
+}
+
+func (m *Monitor) stopped() bool {
+	select {
+	case <-m.done:
+		return true
+	default:
+		return false
+	}
+}
+
 // launch claims a workflow and, if the claim succeeds, starts running it.
 // It reports whether this monitor took the workflow.
 func (m *Monitor) launch(w *model.Workflow) bool {
-	if ok, err := claim(w.Id, m.ID, m.LeaseTTL); err != nil {
+	if m.stopped() {
+		return false
+	}
+	if ok, err := m.eng.claim(w.Id, m.ID, m.LeaseTTL); err != nil {
 		log.Main.Error("could not claim workflow", log.D{"workflow": w.Id, "error": err.Error()})
 		return false
 	} else if !ok {
 		return false //another monitor has it
 	}
 	// we hold the lease now; look at the workflow as it is now, not as it was polled
-	loaded, err := loadWorkflow(w.Id)
+	loaded, err := m.eng.loadWorkflow(w.Id)
 	runw := m.newWorkflow(loaded)
 	if err != nil || (loaded.Status != model.StatusReady && loaded.Status != model.StatusRunning) {
-		release(w.Id, m.ID)
+		m.eng.release(w.Id, m.ID)
 		return false
 	}
 	runw.owner = m.ID
@@ -177,15 +245,15 @@ func (m *Monitor) launch(w *model.Workflow) bool {
 	return true
 }
 
-func SubmitWorkflow(wkfl *model.Workflow) error {
-	if e := SaveWorkflow(wkfl); e != nil {
+func (eng *Engine) SubmitWorkflow(wkfl *model.Workflow) error {
+	if e := eng.SaveWorkflow(wkfl); e != nil {
 		return e
 	} else if wkfl.Id == uuid.Nil {
 		//uh wut
 		//CODE IS SO BAD
 		return fmt.Errorf("submitted workflow but its id was nil")
 	}
-	if m := theDefaultMonitor(); m != nil {
+	if m := eng.defaultMonitor(); m != nil {
 		if wkfl.Status == model.StatusReady {
 			log.Main.Info("Workflow in ready status, submitting for run",
 				log.D{"name": wkfl.Name, "id": wkfl.Id.String()})
@@ -446,7 +514,7 @@ func (m *Monitor) doRunTask(
 			wait := policy.Delay(attempt)
 			softFailTask(task, fmt.Errorf("attempt %d of %d failed: %s. Retrying in %s",
 				attempt, policy.MaxAttempts, execError, wait))
-			retrySleep(wait)
+			m.eng.sleep(wait)
 			mode = taskRun
 		}
 	}
@@ -459,13 +527,9 @@ func (m *Monitor) hasCache(id string) bool {
 	return has
 }
 
-// Notifier is called when a workflow finishes (any final status).
-// Set it before MonitorWorkflows; nil disables notification.
-// Errors are logged and never affect the workflow.
-var Notifier func(model.WorkflowCompleteMsg) error
-
-func notifyWorkflowComplete(workflow Workflow) {
-	if Notifier == nil {
+func (eng *Engine) notifyWorkflowComplete(workflow Workflow) {
+	notify := eng.Notifier
+	if notify == nil {
 		return
 	}
 	wfGuid, err := uuid.Parse(workflow.GetId())
@@ -477,14 +541,17 @@ func notifyWorkflowComplete(workflow Workflow) {
 		WorkflowId: wfGuid,
 		Status:     workflow.GetStatus().String(),
 		Action:     model.WorkflowCompleteMsgAction}
-	if err := Notifier(msg); err != nil {
+	if err := notify(msg); err != nil {
 		log.Main.Error("completion notifier failed", log.D{"workflow": workflow.GetId(), "error": err.Error()})
 	}
 }
 
 func (m *Monitor) runWorkflow(workflow Workflow) {
 	defer func() {
-		m.finished <- workflow
+		select {
+		case m.finished <- workflow:
+		case <-m.done: // the monitor has shut down: nobody is listening
+		}
 	}()
 	if impl, ok := workflow.(*wkflImpl); ok && impl.owner == m.ID {
 		defer m.holdLease(impl)()
@@ -661,6 +728,7 @@ func (m *Monitor) runWorkflow(workflow Workflow) {
 
 func (m *Monitor) workflowFinishedMonitor() {
 	chirp := time.NewTicker(5 * time.Minute)
+	defer chirp.Stop()
 	start := time.Now()
 	for {
 		select {
@@ -668,11 +736,17 @@ func (m *Monitor) workflowFinishedMonitor() {
 			log.Main.Debug("Received workflow done notification",
 				log.D{"workflow": wf.GetId()})
 
-			notifyWorkflowComplete(wf)
+			// a workflow we lost (or abandoned at shutdown) did not finish here:
+			// whoever has it now will report how it ends
+			if l, ok := wf.(interface{ Lost() bool }); !ok || !l.Lost() {
+				m.eng.notifyWorkflowComplete(wf)
+			}
 			m.deleteCache(wf.GetId())
 		case <-chirp.C:
 			log.Main.Debug("Workflow finish monitor heartbeat",
 				log.D{"uptime": fmt.Sprintf("%.2f", time.Since(start).Seconds())})
+		case <-m.done:
+			return
 		}
 	}
 }

@@ -73,11 +73,13 @@ func timesRun(key string) int32 {
 	return 0
 }
 
-func newLeaseMonitor(class string) *Monitor {
-	m := NewMonitor(class)
+func newLeaseMonitor(t *testing.T, class string) *Monitor {
+	m := testEng.NewMonitor(class)
 	m.LeaseTTL = 600 * time.Millisecond
 	m.Heartbeat = 100 * time.Millisecond
-	go m.Run()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go m.Run(ctx)
 	return m
 }
 
@@ -85,7 +87,7 @@ func saveLeaseWorkflow(t *testing.T, class, key string, exec model.TaskExecutor)
 	t.Helper()
 	w := &model.Workflow{Name: key, Class: class, Tasks: []model.Task{
 		{Key: key, Executor: exec, TimeoutMinutes: 1}}}
-	if err := SaveWorkflow(w); err != nil {
+	if err := testEng.SaveWorkflow(w); err != nil {
 		t.Fatal(err)
 	}
 	return w
@@ -95,7 +97,7 @@ func waitStatus(t *testing.T, id uuid.UUID, want model.Status, within time.Durat
 	t.Helper()
 	deadline := time.Now().Add(within)
 	for {
-		w, err := loadWorkflow(id)
+		w, err := testEng.loadWorkflow(id)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -117,7 +119,7 @@ func TestClaimIsExclusive(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			ok, err := claim(w.Id, fmt.Sprintf("m%d", i), time.Minute)
+			ok, err := testEng.claim(w.Id, fmt.Sprintf("m%d", i), time.Minute)
 			if err != nil {
 				t.Error(err)
 			}
@@ -134,27 +136,27 @@ func TestClaimIsExclusive(t *testing.T) {
 
 func TestClaimExpiresAndRenews(t *testing.T) {
 	w := saveLeaseWorkflow(t, "claim-test", "claim-expiry", countExec)
-	if ok, _ := claim(w.Id, "a", 300*time.Millisecond); !ok {
+	if ok, _ := testEng.claim(w.Id, "a", 300*time.Millisecond); !ok {
 		t.Fatal("a should claim a fresh workflow")
 	}
-	if ok, _ := claim(w.Id, "b", time.Minute); ok {
+	if ok, _ := testEng.claim(w.Id, "b", time.Minute); ok {
 		t.Fatal("b must not claim a live lease")
 	}
-	if err := renew(w.Id, "b", time.Minute); err != ErrLeaseLost {
+	if err := testEng.renew(w.Id, "b", time.Minute); err != ErrLeaseLost {
 		t.Fatalf("b renewing a lease it doesn't hold: %v", err)
 	}
-	if err := renew(w.Id, "a", 300*time.Millisecond); err != nil {
+	if err := testEng.renew(w.Id, "a", 300*time.Millisecond); err != nil {
 		t.Fatalf("a renew: %v", err)
 	}
 	time.Sleep(400 * time.Millisecond)
-	if ok, _ := claim(w.Id, "b", time.Minute); !ok {
+	if ok, _ := testEng.claim(w.Id, "b", time.Minute); !ok {
 		t.Fatal("b should claim once a's lease has expired")
 	}
-	if err := renew(w.Id, "a", time.Minute); err != ErrLeaseLost {
+	if err := testEng.renew(w.Id, "a", time.Minute); err != ErrLeaseLost {
 		t.Fatalf("a should have lost the lease: %v", err)
 	}
-	release(w.Id, "b")
-	if ok, _ := claim(w.Id, "c", time.Minute); !ok {
+	testEng.release(w.Id, "b")
+	if ok, _ := testEng.claim(w.Id, "c", time.Minute); !ok {
 		t.Fatal("released workflow should be claimable immediately")
 	}
 }
@@ -166,9 +168,9 @@ func TestTwoMonitorsRunEachWorkflowOnce(t *testing.T) {
 	for i := 0; i < 20; i++ {
 		ws = append(ws, saveLeaseWorkflow(t, class, fmt.Sprintf("once-%d", i), countExec))
 	}
-	newLeaseMonitor(class)
-	newLeaseMonitor(class)
-	newLeaseMonitor(class)
+	newLeaseMonitor(t, class)
+	newLeaseMonitor(t, class)
+	newLeaseMonitor(t, class)
 	for _, w := range ws {
 		waitStatus(t, w.Id, model.StatusSucceeded, 15*time.Second)
 	}
@@ -179,7 +181,7 @@ func TestTwoMonitorsRunEachWorkflowOnce(t *testing.T) {
 		// the status is written before the lease is released, so wait for it
 		var claimedBy string
 		for i := 0; i < 200; i++ {
-			done, _ := loadWorkflow(w.Id)
+			done, _ := testEng.loadWorkflow(w.Id)
 			if claimedBy = done.ClaimedBy; claimedBy == "" {
 				break
 			}
@@ -195,10 +197,10 @@ func TestTwoMonitorsRunEachWorkflowOnce(t *testing.T) {
 func TestExpiredLeaseIsTakenOver(t *testing.T) {
 	const class = "lease-takeover"
 	w := saveLeaseWorkflow(t, class, "takeover", countExec)
-	if ok, _ := claim(w.Id, "dead-monitor", 700*time.Millisecond); !ok {
+	if ok, _ := testEng.claim(w.Id, "dead-monitor", 700*time.Millisecond); !ok {
 		t.Fatal("setup claim failed")
 	}
-	newLeaseMonitor(class)
+	newLeaseMonitor(t, class)
 	time.Sleep(300 * time.Millisecond)
 	if n := timesRun("takeover"); n != 0 {
 		t.Fatalf("ran %d times while another monitor held the lease", n)
@@ -213,14 +215,14 @@ func TestExpiredLeaseIsTakenOver(t *testing.T) {
 func TestLostLeaseFencesWrites(t *testing.T) {
 	const class = "lease-fence"
 	w := saveLeaseWorkflow(t, class, "fenced", blockExec)
-	m := newLeaseMonitor(class)
+	m := newLeaseMonitor(t, class)
 	select {
 	case <-blockStart:
 	case <-time.After(10 * time.Second):
 		t.Fatal("task never started")
 	}
 	// steal the lease out from under the running monitor
-	_, err := db().Workflows.Update(context.Background(), w.Id,
+	_, err := testEng.stores.Workflows.Update(context.Background(), w.Id,
 		interlocutor.Patch{"claimedBy": "thief", "leaseUntil": time.Now().UTC().Add(time.Hour)}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -229,7 +231,7 @@ func TestLostLeaseFencesWrites(t *testing.T) {
 	close(blockGate)                   // let the task finish
 	time.Sleep(500 * time.Millisecond)
 
-	got, _ := loadWorkflow(w.Id)
+	got, _ := testEng.loadWorkflow(w.Id)
 	if got.Status == model.StatusSucceeded || got.Status == model.StatusHardFailed {
 		t.Fatalf("stale monitor %s wrote a final status (%s) after losing its lease", m.ID, got.Status)
 	}

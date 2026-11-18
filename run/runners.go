@@ -52,7 +52,7 @@ const maxChildDepth = 8
 // payload (a map, as it arrives from JSON or YAML) into a created child
 // workflow, and rewrites the payload to reference it. Anything else is left
 // alone. What it creates is recorded in tr.
-func createInlineChild(t *model.Task, tr *tracker) error {
+func (eng *Engine) createInlineChild(t *model.Task, tr *tracker) error {
 	if t.Executor != model.WorkflowExecutor {
 		return nil
 	}
@@ -89,7 +89,7 @@ func createInlineChild(t *model.Task, tr *tracker) error {
 	child.Status = model.StatusPaused
 	tr.depth++
 	defer func() { tr.depth-- }()
-	if err := saveWorkflowIn(&child, "", true, tr); err != nil {
+	if err := eng.saveWorkflowIn(&child, "", true, tr); err != nil {
 		name := child.Name
 		if name == "" {
 			name = "(unnamed)"
@@ -97,32 +97,6 @@ func createInlineChild(t *model.Task, tr *tracker) error {
 		return annotate(err, "inline workflow %s", name)
 	}
 	t.Payload = map[string]any{"workflowId": child.Id.String()}
-	return nil
-}
-
-func (swp *ChildWorkflowPayload) Save() error {
-	if swp.WorkflowId != uuid.Nil {
-		//already been saved
-		return nil
-	} else if swp.Workflow == nil {
-		return fmt.Errorf("no workflow was set. Cannot save")
-	} else {
-		//create a unique guid as a class for this workflow
-		//and then put it in "paused"
-		//so that nobody monitors or runs it except us
-		log.Main.Info("Saving child workflow payload", log.D{"name": swp.Workflow.Name})
-		swp.Workflow.Class = fmt.Sprintf("child-workflow-%s", uuid.New())
-		swp.Workflow.Status = model.StatusPaused
-		if e := SubmitWorkflow(swp.Workflow); e != nil {
-			return e
-		} else {
-			log.Main.Info(
-				"Child workflow payload saved",
-				log.D{"name": swp.Workflow.Name, "id": swp.Workflow.Id.String()},
-			)
-			swp.WorkflowId = swp.Workflow.Id
-		}
-	}
 	return nil
 }
 
@@ -143,7 +117,8 @@ func (workflowEngineTaskRunner) CanRetry() bool {
 
 func (w *workflowEngineTaskRunner) ExpectedRuntime() time.Duration {
 	payload := ChildWorkflowPayload{}
-	if w.task == nil {
+	eng := engineOf(w.task)
+	if w.task == nil || eng == nil {
 		log.Main.Error("Task was not set, cannot get expected runtime", log.D{"task": "nil"})
 		return defaultWorkflowRuntime
 	} else if ce := w.task.LoadConfig(&payload); ce != nil {
@@ -153,7 +128,7 @@ func (w *workflowEngineTaskRunner) ExpectedRuntime() time.Duration {
 		)
 		return defaultWorkflowRuntime
 	} else {
-		return CalculateExpectedWorkflowRuntime(payload.WorkflowId)
+		return eng.CalculateExpectedWorkflowRuntime(payload.WorkflowId)
 	}
 }
 
@@ -170,12 +145,17 @@ func (w *workflowEngineTaskRunner) Run(workflow Workflow) error {
 	if w.task == nil {
 		return fmt.Errorf("task was not set for %s, cannot run child workflow", w.Name())
 	}
+	mon := monitorOf(workflow)
+	if mon == nil {
+		return fmt.Errorf("no monitor available to run child workflow of task %s", w.task.Key())
+	}
+	eng := mon.eng
 	payload := ChildWorkflowPayload{}
 	if ce := w.task.LoadConfig(&payload); ce != nil {
 		return ce
 	} else if ve := payload.Validate(); ve != nil {
 		return ve
-	} else if wkfl, we := GetWorkflow(payload.WorkflowId); we != nil {
+	} else if wkfl, we := eng.GetWorkflow(payload.WorkflowId); we != nil {
 		return we
 	} else {
 		log.Main.Info(
@@ -183,19 +163,18 @@ func (w *workflowEngineTaskRunner) Run(workflow Workflow) error {
 			log.D{"task": w.task.Key(), "parent workflow": workflow.GetId(), "child workflow": payload.WorkflowId},
 		)
 		// run the child inline on the parent's monitor, under its own lease
-		mon := monitorOf(workflow)
 		impl, ok := wkfl.(*wkflImpl)
 		if mon == nil || !ok {
 			return fmt.Errorf("no monitor available to run child workflow %s", payload.WorkflowId)
 		}
-		if got, ce := claim(impl.Wkfl.Id, mon.ID, mon.LeaseTTL); ce != nil {
+		if got, ce := eng.claim(impl.Wkfl.Id, mon.ID, mon.LeaseTTL); ce != nil {
 			return ce
 		} else if !got {
 			return fmt.Errorf("child workflow %s is being run by another monitor", payload.WorkflowId)
 		}
 		impl.mon, impl.owner = mon, mon.ID
 		mon.runWorkflow(impl)
-		wkfl, we = GetWorkflow(payload.WorkflowId)
+		wkfl, we = eng.GetWorkflow(payload.WorkflowId)
 		if we != nil {
 			return fmt.Errorf("unable to reload child workflow after run completed. %s", we.Error())
 		} else {
@@ -218,6 +197,22 @@ func (w *workflowEngineTaskRunner) Run(workflow Workflow) error {
 
 func (w *workflowEngineTaskRunner) SetTask(t WorkflowTask) {
 	w.task = t
+}
+
+// workflowEngine finds the engine a workflow belongs to.
+func workflowEngine(w Workflow) *Engine {
+	if e, ok := w.(interface{ engine() *Engine }); ok {
+		return e.engine()
+	}
+	return nil
+}
+
+// engineOf finds the engine a task belongs to.
+func engineOf(t WorkflowTask) *Engine {
+	if e, ok := t.(interface{ engine() *Engine }); ok {
+		return e.engine()
+	}
+	return nil
 }
 
 func monitorOf(w Workflow) *Monitor {

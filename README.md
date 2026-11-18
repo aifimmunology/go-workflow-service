@@ -186,13 +186,14 @@ afterwards. The status defaults to `Ready`; `Paused` is the only other one allow
   retry: {maxAttempts: 4, backoffSeconds: 5, factor: 2, maxBackoffSeconds: 120}
 ```
 
-`maxAttempts` counts every try, the first included; `1` means no retries. A task that sets no
-policy gets its runner's default: 3 attempts with 5s/10s backoff for runners that are safe to
-repeat, a single attempt for the rest. The `HTTP` executor already retries each request itself
-(the payload's `retries`), and `Argo` retries inside the cluster (a template's `retryStrategy`),
-so neither adds engine attempts unless the task sets a `retry` policy. A runner can mark an error
-permanent (`run.Permanent(err)`) when the same input would fail again: a bad payload, an unknown
-template, a 4xx. Those are never retried. `attempt` on the task shows the tries so far.
+`maxAttempts` counts every try, the first included; `1` means no retries. **HTTP and HTTPPoller
+tasks, and Argo tasks, do not retry unless you ask**: HTTP makes one request (add `retries: N` to
+the payload to repeat a failed request N times with backoff inside the one attempt, or a `retry`
+policy on the task to repeat the whole task), and Argo retries inside the cluster (a template's
+`retryStrategy`). A task that sets no policy gets its runner's default, which is a single attempt
+for the runners shipped here. A runner can mark an error permanent (`run.Permanent(err)`) when the
+same input would fail again: a bad payload, an unknown template, a 4xx. Those are never retried.
+`attempt` on the task shows the tries so far.
 
 **The engine never re-runs a workflow by itself.** When a task is out of attempts the workflow
 fails. Two explicit operations restart one:
@@ -280,6 +281,27 @@ Tasks are the unit of side effects, so make them idempotent where you can: a
 task that was mid-flight when its monitor stalled may be observed by two
 monitors briefly. SQLite is fine for several monitors inside one process; for
 several processes or machines use Postgres (`store.OpenGORM`) or MongoDB.
+
+**Shutdown.** When the service is stopped (SIGINT/SIGTERM) its monitor stops taking work and
+releases the lease on every workflow it was running, so another monitor picks them up straight
+away instead of waiting up to 60 s for the leases to expire. Tasks that were in flight are not
+cancelled and not reported as finished: the workflow stays `Running` and its next monitor
+re-monitors them, which is another reason to make tasks idempotent.
+
+## Using the engine from Go
+
+Everything that touches the database goes through an `Engine`, so a process can run several
+(each with its own stores and monitors) and tests can have their own:
+
+```go
+stores, _ := store.OpenSQLite("workflow.db")
+eng := run.NewEngine(stores)      // LeaseTTL, LeaseHeartbeat, PollInterval, Notifier can be set here
+go eng.RunMonitor(ctx, "")        // returns after ctx is cancelled and the leases are released
+router := api.NewRouter(eng)
+```
+
+`run.RegisterTaskRunner` adds an executor for every engine made afterwards (a contrib package calls
+it from `init`); `eng.RegisterTaskRunner` adds one to a single engine.
 
 ## Layout
 

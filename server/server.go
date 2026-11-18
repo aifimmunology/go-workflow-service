@@ -94,16 +94,34 @@ func Run(ctx context.Context, stores *store.Stores, cfg Config) error {
 		log.Info("listening on loopback only; set WORKFLOW_LISTEN (e.g. 0.0.0.0:4880) to accept connections from other machines, "+
 			"after making sure something authenticates them", "addr", addr)
 	}
-	run.Init(stores)
+	eng := run.NewEngine(stores)
 	if cfg.WebhookURL != "" {
-		run.Notifier = run.WebhookNotifier(cfg.WebhookURL, cfg.WebhookToken)
+		eng.Notifier = run.WebhookNotifier(cfg.WebhookURL, cfg.WebhookToken)
 	}
+	// However Run ends, stop the monitor and wait (briefly) for it to release
+	// the leases on the workflows it was running, so another monitor can take
+	// them over at once.
+	monCtx, stopMonitor := context.WithCancel(ctx)
+	monitorDone := make(chan struct{})
+	defer func() {
+		stopMonitor()
+		select {
+		case <-monitorDone:
+		case <-time.After(10 * time.Second):
+			log.Warn("the monitor did not stop in time; its workflow leases will expire on their own")
+		}
+	}()
 	if cfg.Monitor {
-		go run.MonitorWorkflows(cfg.MonitorClass)
+		go func() {
+			defer close(monitorDone)
+			eng.RunMonitor(monCtx, cfg.MonitorClass)
+		}()
+	} else {
+		close(monitorDone)
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok")) })
-	mux.Handle("/", api.NewRouter(stores))
+	mux.Handle("/", api.NewRouter(eng))
 	h := handlers.CORS(
 		handlers.AllowedOrigins(cfg.AllowedOrigins),
 		handlers.AllowedHeaders([]string{"X-Requested-With", "Content-Type", "Authorization"}),

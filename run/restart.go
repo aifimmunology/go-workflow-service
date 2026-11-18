@@ -24,8 +24,8 @@ import (
 // a conflict and the caller can try again later.
 
 // ResumeWorkflow re-runs a Failed or Canceled workflow from where it stopped.
-func ResumeWorkflow(id uuid.UUID) (*model.Workflow, error) {
-	return restart(id, "resume", func(s model.Status) error {
+func (eng *Engine) ResumeWorkflow(id uuid.UUID) (*model.Workflow, error) {
+	return eng.restart(id, "resume", func(s model.Status) error {
 		if s == model.StatusHardFailed || s == model.StatusCanceled {
 			return nil
 		}
@@ -42,8 +42,8 @@ func ResumeWorkflow(id uuid.UUID) (*model.Workflow, error) {
 
 // ResetWorkflow puts a workflow and all its tasks back to Ready, so the next
 // run starts from the beginning. Data the earlier run wrote is left in place.
-func ResetWorkflow(id uuid.UUID) (*model.Workflow, error) {
-	return restart(id, "reset", func(s model.Status) error {
+func (eng *Engine) ResetWorkflow(id uuid.UUID) (*model.Workflow, error) {
+	return eng.restart(id, "reset", func(s model.Status) error {
 		if s == model.StatusPaused {
 			return interlocutor.Conflict("a %s workflow cannot be reset; set its status to %s to release it",
 				model.StatusPaused, model.StatusReady)
@@ -52,9 +52,9 @@ func ResetWorkflow(id uuid.UUID) (*model.Workflow, error) {
 	}, func(*model.Task) bool { return true })
 }
 
-func restart(id uuid.UUID, action string, allowed func(model.Status) error, reset func(*model.Task) bool) (*model.Workflow, error) {
+func (eng *Engine) restart(id uuid.UUID, action string, allowed func(model.Status) error, reset func(*model.Task) bool) (*model.Workflow, error) {
 	ctx := context.Background()
-	w, err := db().Workflows.Get(ctx, id)
+	w, err := eng.stores.Workflows.Get(ctx, id)
 	if err != nil {
 		return nil, err
 	}
@@ -62,23 +62,23 @@ func restart(id uuid.UUID, action string, allowed func(model.Status) error, rese
 		return nil, err
 	}
 	owner := "restart-" + uuid.NewString()[:8]
-	ok, err := claim(id, owner, LeaseTTL)
+	ok, err := eng.claim(id, owner, eng.LeaseTTL)
 	if err != nil {
 		return nil, err
 	}
 	if !ok {
 		return nil, interlocutor.Conflict("workflow %s is being run by a monitor; try again when it has stopped", id)
 	}
-	defer release(id, owner)
+	defer eng.release(id, owner)
 
 	// we hold the lease: look again at the state we are about to change
-	if w, err = db().Workflows.Get(ctx, id); err != nil {
+	if w, err = eng.stores.Workflows.Get(ctx, id); err != nil {
 		return nil, err
 	}
 	if err := allowed(w.Status); err != nil {
 		return nil, err
 	}
-	tasks, err := getTasksForWorkflow(w)
+	tasks, err := eng.getTasksForWorkflow(w)
 	if err != nil {
 		return nil, err
 	}
@@ -92,21 +92,21 @@ func restart(id uuid.UUID, action string, allowed func(model.Status) error, rese
 		t.StartTime, t.EndTime = time.Time{}, time.Time{}
 		t.Messages = append(t.Messages, model.WorkflowMessage{
 			Message: fmt.Sprintf("Task %s by request", action), MonitorId: owner, Timestamp: time.Now()})
-		if err := SaveTask(t); err != nil {
+		if err := eng.SaveTask(t); err != nil {
 			return nil, fmt.Errorf("could not %s task %s: %w", action, t.Key, err)
 		}
 	}
 	msgs := append(w.Messages, model.WorkflowMessage{
 		Message: fmt.Sprintf("Workflow %s by request", action), MonitorId: owner, Timestamp: time.Now()})
 	// fenced: only written if we still hold the lease
-	updated, err := db().Workflows.Update(ctx, id,
+	updated, err := eng.stores.Workflows.Update(ctx, id,
 		interlocutor.Patch{"status": model.StatusReady, "messages": msgs},
 		interlocutor.Filter{"claimedBy": owner})
 	if err = fenced(err); err != nil {
 		return nil, err
 	}
 	// let go of the lease before waking a monitor, so it can claim the workflow
-	release(id, owner)
-	WakeMonitors()
+	eng.release(id, owner)
+	eng.WakeMonitors()
 	return updated, nil
 }
