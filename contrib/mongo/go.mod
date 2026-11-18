@@ -4,7 +4,7 @@ go 1.26.4
 
 require (
 	github.com/aifimmunology/go-interlocutor/store/mongostore v0.0.1
-	github.com/aifimmunology/go-workflow-service v0.0.1
+	github.com/aifimmunology/go-workflow-service v0.0.2
 	github.com/google/uuid v1.6.0
 	go.mongodb.org/mongo-driver/v2 v2.9.3
 )

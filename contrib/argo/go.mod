@@ -3,7 +3,7 @@ module github.com/aifimmunology/go-workflow-service/contrib/argo
 go 1.26.4
 
 require (
-	github.com/aifimmunology/go-workflow-service v0.0.1
+	github.com/aifimmunology/go-workflow-service v0.0.2
 	github.com/argoproj/argo-workflows/v3 v3.7.16
 	k8s.io/apimachinery v0.34.1
 	k8s.io/client-go v0.34.1
