@@ -489,6 +489,8 @@ func TestFailingWorkflow(t *testing.T) {
 }
 
 func TestMain(m *testing.M) {
+	// tests call local httptest servers; the allowlist itself is tested in allowlist_test.go
+	os.Setenv(AllowedHostsEnv, "*")
 	dir, err := os.MkdirTemp("", "wf-test")
 	if err != nil {
 		panic(err)

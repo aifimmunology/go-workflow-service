@@ -427,7 +427,7 @@ func doHttpTaskRequest(tskr httpTasker, t WorkflowTask, w Workflow) (map[string]
 	req = req.WithContext(ctx)
 	req.Header.Set(WorkflowHeaderFlag, w.GetId())
 	req.Header.Set(TaskHeaderFlag, t.GetId())
-	cl := &http.Client{}
+	cl := &http.Client{CheckRedirect: checkRedirect}
 
 	if resp, re := cl.Do(req); re != nil {
 		return nil, fmt.Errorf("request to %s failed. %s",
@@ -523,19 +523,34 @@ func validateURL(u string) error {
 	return checkHostAllowed(parsed.Hostname())
 }
 
-// checkHostAllowed enforces WORKFLOW_HTTP_ALLOWED_HOSTS, a comma-separated list
-// of hostnames HTTP tasks may call. Unset means any host is allowed, which
-// lets anyone who can create workflows make this service issue requests on
-// its network (SSRF). Set it in any shared deployment.
+// AllowedHostsEnv names the operator's allowlist of hosts HTTP tasks may call.
+const AllowedHostsEnv = "WORKFLOW_HTTP_ALLOWED_HOSTS"
+
+// checkHostAllowed enforces WORKFLOW_HTTP_ALLOWED_HOSTS: a comma-separated list
+// of hostnames HTTP tasks may call, or "*" to allow any host. Left unset (or
+// empty) the service makes no outbound HTTP requests at all, so that nobody who
+// can create a workflow can make this service issue requests on its network
+// (SSRF) unless the operator has chosen to allow it.
 func checkHostAllowed(host string) error {
-	list := os.Getenv("WORKFLOW_HTTP_ALLOWED_HOSTS")
+	list := strings.TrimSpace(os.Getenv(AllowedHostsEnv))
 	if list == "" {
-		return nil
+		return fmt.Errorf("HTTP request to %s blocked: %s is not set, and this service makes no "+
+			"outbound HTTP requests until the operator sets it to a comma-separated list of "+
+			"allowed hosts (or * to allow any host)", host, AllowedHostsEnv)
 	}
 	for _, h := range strings.Split(list, ",") {
-		if strings.EqualFold(strings.TrimSpace(h), host) {
+		if h = strings.TrimSpace(h); h == "*" || strings.EqualFold(h, host) {
 			return nil
 		}
 	}
-	return fmt.Errorf("host %s is not in WORKFLOW_HTTP_ALLOWED_HOSTS", host)
+	return fmt.Errorf("HTTP request to %s blocked: host is not in %s", host, AllowedHostsEnv)
+}
+
+// checkRedirect applies the allowlist to every redirect, so an allowed host
+// cannot bounce a request to one that is not.
+func checkRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return fmt.Errorf("stopped after %d redirects", len(via))
+	}
+	return checkHostAllowed(req.URL.Hostname())
 }

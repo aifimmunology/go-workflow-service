@@ -31,7 +31,7 @@ and `SkipAuthorize()` (see `api/api.go`) to say so explicitly.
 proxy (IAP, oauth2-proxy, a mesh), or replace those two calls with
 `Authenticate` / `Authorize` functions. Also remember that HTTP tasks make
 requests from inside your network on behalf of anyone who can create a
-workflow: set `WORKFLOW_HTTP_ALLOWED_HOSTS`.
+workflow: set `WORKFLOW_HTTP_ALLOWED_HOSTS` (HTTP tasks fail until you do).
 
 | variable | meaning |
 |---|---|
@@ -41,7 +41,7 @@ workflow: set `WORKFLOW_HTTP_ALLOWED_HOSTS`.
 | `WORKFLOW_MONITOR=false` | API only; do not run workflows in this process |
 | `WORKFLOW_MONITOR_CLASS` | only run workflows of this class (default: all) |
 | `WORKFLOW_WEBHOOK_URL`, `WORKFLOW_WEBHOOK_TOKEN` | POST here when a workflow finishes |
-| `WORKFLOW_HTTP_ALLOWED_HOSTS` | comma-separated hosts HTTP tasks may call. **Set this on any shared deployment**: unset means any host, which lets whoever can create workflows make this service call into its own network |
+| `WORKFLOW_HTTP_ALLOWED_HOSTS` | comma-separated hosts HTTP and HTTPPoller tasks may call, or `*` for any host. **Unset or empty, every HTTP task fails** with an error naming this variable. Redirects are checked against the list too. `*` lets whoever can create workflows make this service call into its own network |
 | `WORKFLOW_SECRET_*` | secrets HTTP task headers can reference as `$WORKFLOW_SECRET_NAME` |
 | `ORIGIN_ALLOWED` | CORS origins |
 
