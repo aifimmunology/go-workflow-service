@@ -36,6 +36,7 @@ workflow: set `WORKFLOW_HTTP_ALLOWED_HOSTS`.
 | variable | meaning |
 |---|---|
 | `PORT` | listen port (4880) |
+| `WORKFLOW_LISTEN` | listen address, `host:port`. **Default: loopback only** (`127.0.0.1:PORT`), reachable from this machine alone. Set it (e.g. `0.0.0.0:4880`) to accept connections from other machines; see [Listening and Docker](#listening-and-docker) |
 | `WORKFLOW_DB` | SQLite file (`workflow.db`) |
 | `WORKFLOW_MONITOR=false` | API only; do not run workflows in this process |
 | `WORKFLOW_MONITOR_CLASS` | only run workflows of this class (default: all) |
@@ -45,6 +46,25 @@ workflow: set `WORKFLOW_HTTP_ALLOWED_HOSTS`.
 | `ORIGIN_ALLOWED` | CORS origins |
 
 UI: `/ui/` and `/ui/flow/{id}`. Extra routes: `GET /workflow/{id}/full`, `GET /workflow/{id}/events` (SSE), `GET /task/{id}/logs`.
+
+## Listening and Docker
+
+The API has no authentication, so by default the service listens on loopback only
+(`127.0.0.1:4880`): you can reach it from the machine it runs on and from nowhere else.
+
+To accept connections from other machines you must say so, by setting `WORKFLOW_LISTEN`
+to a non-loopback address (`WORKFLOW_LISTEN=0.0.0.0:4880` for all interfaces). The service
+logs a warning at startup when you do. That setting is your acknowledgement that you have
+put authentication and authorization in front of the service, or are otherwise restricting
+who can reach it. The service makes no such choice for you.
+
+**Docker:** a container's loopback is its own, so with the default a published port
+(`-p 4880:4880`) will refuse connections. The image does not set `WORKFLOW_LISTEN`; to
+deploy it you have to add the explicit allow yourself, e.g.
+`docker run -e WORKFLOW_LISTEN=0.0.0.0:4880 -p 127.0.0.1:4880:4880 ...` (publishing to
+`127.0.0.1` on the host keeps it local too), and likewise in Kubernetes manifests or Compose
+files. `PORT` alone does not open the service up. The same applies to platforms that inject
+`PORT` (Cloud Run and the like): set `WORKFLOW_LISTEN` there as well.
 
 ## Submitting workflows
 
