@@ -3,6 +3,7 @@ package run
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -165,5 +166,59 @@ func checkPayload(payload map[string]any, t *testing.T, key string, expected any
 		t.Errorf("payload was missing %s key", key)
 	} else if v != expected {
 		t.Errorf("%s key was %v instead of %v", key, v, expected)
+	}
+}
+
+// Every example definition we ship must parse strictly: no unknown fields.
+func TestExampleDefinitionsParse(t *testing.T) {
+	files, _ := filepath.Glob("../yaml/*.yaml")
+	if len(files) == 0 {
+		t.Fatal("no example definitions found")
+	}
+	for _, f := range files {
+		raw, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		vars := map[string]any{}
+		for _, m := range variableRegex.FindAllStringSubmatch(string(raw), -1) {
+			if !isValidRuntimeVar(m[1]) {
+				vars[m[1]] = "x"
+			}
+		}
+		if _, err := ParseWorkflowYAML(raw, vars); err != nil {
+			t.Errorf("%s: %v", f, err)
+		}
+	}
+}
+
+func TestParseWorkflowYAMLIsStrict(t *testing.T) {
+	good := "name: n\ntasks:\n  - key: a\n    executor: HTTP\n    payload: {url: \"http://x/${who}\"}\n    retry: {maxAttempts: 2}\n"
+	wf, err := ParseWorkflowYAML([]byte(good), map[string]any{"who": "bob"})
+	if err != nil || len(wf.Tasks) != 1 || wf.Tasks[0].Retry == nil || wf.Tasks[0].Retry.MaxAttempts != 2 {
+		t.Fatalf("good definition: %+v %v", wf, err)
+	}
+	if p, _ := wf.Tasks[0].Payload.(map[string]any); p["url"] != "http://x/bob" {
+		t.Errorf("variable not replaced: %v", wf.Tasks[0].Payload)
+	}
+	// JSON is YAML
+	if _, err := ParseWorkflowYAML([]byte(`{"name":"j","tasks":[{"key":"a","executor":"HTTP"}]}`), nil); err != nil {
+		t.Errorf("JSON should parse: %v", err)
+	}
+	for name, bad := range map[string]string{
+		"misspelt task field":     "name: n\ntasks:\n  - key: a\n    executor: HTTP\n    dependOn: [b]\n",
+		"misspelt workflow field": "name: n\ntaks: []\n",
+		"engine-owned field":      "name: n\nclaimedBy: me\n",
+		"unknown variable":        "name: ${nope}\n",
+		"not a mapping":           "- a\n- b\n",
+	} {
+		if _, err := ParseWorkflowYAML([]byte(bad), nil); err == nil {
+			t.Errorf("%s should be rejected", name)
+		}
+	}
+	// run-time variables are left for run time
+	rt := "name: n\ntasks:\n  - key: a\n    executor: HTTP\n    payload: {url: \"http://x/${workflow.data.id}\"}\n"
+	if _, err := ParseWorkflowYAML([]byte(rt), nil); err != nil {
+		t.Errorf("run-time variable should be allowed: %v", err)
 	}
 }

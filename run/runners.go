@@ -1,9 +1,12 @@
 package run
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"time"
 
+	"github.com/aifimmunology/go-interlocutor"
 	"github.com/aifimmunology/go-workflow-service/internal/log"
 	"github.com/aifimmunology/go-workflow-service/model"
 
@@ -25,9 +28,76 @@ type TaskRunner interface {
 	CanRetry() bool
 }
 
+// ChildWorkflowPayload is the payload of a "Workflow" task: a workflow that is
+// run as one step of its parent.
+//
+//	payload:
+//	  workflowId: <uuid>     # an existing workflow, or
+//	  workflow: { name: ..., tasks: [...] }   # defined inline, same shape as a
+//	                                          # top-level workflow
+//
+// An inline definition is created together with the parent: a Paused workflow
+// of its own, in a class no monitor serves, that the parent runs when the task's
+// turn comes. The inline body is then replaced by the new workflowId. Creating
+// the parent fails, and creates nothing, if the child cannot be created.
 type ChildWorkflowPayload struct {
-	WorkflowId uuid.UUID `json:"workflowId" bson:"workflowId" yaml:"workflowId"`
-	Workflow   *model.Workflow
+	WorkflowId uuid.UUID       `json:"workflowId,omitempty" bson:"workflowId" yaml:"workflowId,omitempty"`
+	Workflow   *model.Workflow `json:"workflow,omitempty" bson:"workflow,omitempty" yaml:"workflow,omitempty"`
+}
+
+// maxChildDepth bounds how deeply inline workflows may nest.
+const maxChildDepth = 8
+
+// createInlineChild turns an inline child definition in a Workflow task's
+// payload (a map, as it arrives from JSON or YAML) into a created child
+// workflow, and rewrites the payload to reference it. Anything else is left
+// alone. What it creates is recorded in tr.
+func createInlineChild(t *model.Task, tr *tracker) error {
+	if t.Executor != model.WorkflowExecutor {
+		return nil
+	}
+	m, ok := t.Payload.(map[string]any)
+	if !ok {
+		return nil
+	}
+	raw, inline := m["workflow"]
+	if !inline {
+		return nil
+	}
+	if id, has := m["workflowId"]; has && id != nil && id != "" {
+		return interlocutor.BadRequest("a Workflow task takes workflowId or an inline workflow, not both")
+	}
+	if tr.depth >= maxChildDepth {
+		return interlocutor.BadRequest("inline workflows are nested more than %d deep", maxChildDepth)
+	}
+	b, err := json.Marshal(raw)
+	if err != nil {
+		return interlocutor.BadRequest("the inline workflow is not valid: %s", err)
+	}
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields() // a misspelt field is an error, not silently ignored
+	var child model.Workflow
+	if err := dec.Decode(&child); err != nil {
+		return interlocutor.BadRequest("the inline workflow is not valid: %s", err)
+	}
+	if len(child.Tasks) == 0 {
+		return interlocutor.BadRequest("the inline workflow has no tasks")
+	}
+	// a workflow of its own that nothing but its parent will run
+	child.Id = uuid.Nil
+	child.Class = fmt.Sprintf("child-workflow-%s", uuid.New())
+	child.Status = model.StatusPaused
+	tr.depth++
+	defer func() { tr.depth-- }()
+	if err := saveWorkflowIn(&child, "", true, tr); err != nil {
+		name := child.Name
+		if name == "" {
+			name = "(unnamed)"
+		}
+		return annotate(err, "inline workflow %s", name)
+	}
+	t.Payload = map[string]any{"workflowId": child.Id.String()}
+	return nil
 }
 
 func (swp *ChildWorkflowPayload) Save() error {
@@ -65,8 +135,10 @@ func (swp *ChildWorkflowPayload) Validate() error {
 
 type workflowEngineTaskRunner struct{ task WorkflowTask }
 
+// CanRetry is false: a child workflow that has failed is finished and cannot be
+// run again by repeating the task. Resume or reset the parent instead.
 func (workflowEngineTaskRunner) CanRetry() bool {
-	return true
+	return false
 }
 
 func (w *workflowEngineTaskRunner) ExpectedRuntime() time.Duration {
@@ -108,7 +180,7 @@ func (w *workflowEngineTaskRunner) Run(workflow Workflow) error {
 	} else {
 		log.Main.Info(
 			"Initiating run of child workflow",
-			log.D{"task": w.task.Key(), "parent workflow": workflow.GetId(), "child workflow": workflow.GetId()},
+			log.D{"task": w.task.Key(), "parent workflow": workflow.GetId(), "child workflow": payload.WorkflowId},
 		)
 		// run the child inline on the parent's monitor, under its own lease
 		mon := monitorOf(workflow)
@@ -133,7 +205,7 @@ func (w *workflowEngineTaskRunner) Run(workflow Workflow) error {
 					"task":            w.task.Key(),
 					"status":          wkfl.GetStatus(),
 					"parent workflow": workflow.GetId(),
-					"child workflow":  workflow.GetId(),
+					"child workflow":  payload.WorkflowId,
 				},
 			)
 			if wkfl.GetStatus() != model.StatusSucceeded {

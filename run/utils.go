@@ -62,7 +62,16 @@ func (t *taskNode) String() string {
 
 // tracker remembers what a save created, so a failed save can undo it. A nil
 // tracker records nothing.
-type tracker struct{ taskIDs, dataIDs []uuid.UUID }
+type tracker struct {
+	taskIDs, dataIDs, workflowIDs []uuid.UUID
+	depth                         int // nesting of inline child workflows being created
+}
+
+func (tr *tracker) workflow(id uuid.UUID) {
+	if tr != nil {
+		tr.workflowIDs = append(tr.workflowIDs, id)
+	}
+}
 
 func (tr *tracker) task(id uuid.UUID) {
 	if tr != nil {
@@ -82,13 +91,19 @@ func (tr *tracker) rollback() {
 		return
 	}
 	ctx := context.Background()
+	gone := func(err error) bool { return err == nil || interlocutor.KindOf(err) == interlocutor.KindNotFound }
+	for _, id := range tr.workflowIDs {
+		if _, err := db().Workflows.Delete(ctx, id); !gone(err) {
+			log.Main.Error("rollback: could not delete workflow", log.D{"workflow": id, "error": err.Error()})
+		}
+	}
 	for _, id := range tr.taskIDs {
-		if _, err := db().Tasks.Delete(ctx, id); err != nil {
+		if _, err := db().Tasks.Delete(ctx, id); !gone(err) {
 			log.Main.Error("rollback: could not delete task", log.D{"task": id, "error": err.Error()})
 		}
 	}
 	for _, id := range tr.dataIDs {
-		if _, err := db().Data.Delete(ctx, id); err != nil {
+		if _, err := db().Data.Delete(ctx, id); !gone(err) {
 			log.Main.Error("rollback: could not delete data", log.D{"data": id, "error": err.Error()})
 		}
 	}
@@ -170,6 +185,9 @@ func saveTaskTx(t *model.Task, tr *tracker, forceCreate bool) (err error) {
 		return interlocutor.BadRequest("%s", e.Error())
 	}
 	if creating {
+		if e := createInlineChild(t, tr); e != nil {
+			return e
+		}
 		//do we have a payload that saves?
 		if ps, is := t.Payload.(Saver); is {
 			if e := ps.Save(); e != nil {
@@ -234,13 +252,26 @@ func saveWorkflow(w *model.Workflow, owner string) error {
 // saveWorkflowTx saves a workflow. With a non-empty owner the save is fenced:
 // it only happens if owner still holds the workflow's lease, otherwise
 // ErrLeaseLost.
-func saveWorkflowTx(w *model.Workflow, owner string, create bool) (err error) {
-	tr := &tracker{}
+func saveWorkflowTx(w *model.Workflow, owner string, create bool) error {
+	return saveWorkflowIn(w, owner, create, nil)
+}
+
+// saveWorkflowIn is saveWorkflowTx with an optional tracker from the caller. A
+// caller that passes one (an inline child workflow being created for its
+// parent, or a dry run) owns the rollback: this call records what it creates
+// in the tracker and leaves the undoing to the caller.
+func saveWorkflowIn(w *model.Workflow, owner string, create bool, shared *tracker) (err error) {
+	tr, own := shared, shared == nil
+	if own {
+		tr = &tracker{}
+	}
 	origTaskIDs, origDataID, origTasks, origData := len(w.TaskIds), w.DataId, w.Tasks, w.Data
 	defer func() {
 		if err != nil {
 			createdTasks := slices.Clone(tr.taskIDs)
-			tr.rollback()
+			if own {
+				tr.rollback()
+			}
 			//leave w as we found it so the caller can fix it and try again
 			w.TaskIds, w.DataId, w.Tasks, w.Data = w.TaskIds[:origTaskIDs], origDataID, origTasks, origData
 			for i := range w.Tasks {
@@ -299,12 +330,10 @@ func saveWorkflowTx(w *model.Workflow, owner string, create bool) (err error) {
 		}
 		w.Id = created.Id
 		// the workflow exists: if what follows fails it must go too
+		tr.workflow(w.Id)
 		defer func() {
-			if err != nil {
-				db().Workflows.Delete(ctx, w.Id)
-				if generated {
-					w.Id = uuid.Nil
-				}
+			if err != nil && generated {
+				w.Id = uuid.Nil
 			}
 		}()
 	} else {
@@ -466,7 +495,9 @@ func annotate(err error, format string, args ...any) error {
 	ctx := fmt.Sprintf(format, args...)
 	var ie *interlocutor.Error
 	if errors.As(err, &ie) && ie.Kind != interlocutor.KindInternal {
-		return interlocutor.Wrap(err, ie.Kind, "%s: %s", ctx, ie.Message)
+		// same cause as the original, not the original as the cause: the
+		// message would repeat itself
+		return &interlocutor.Error{Kind: ie.Kind, Message: ctx + ": " + ie.Message, Err: ie.Err}
 	}
 	return fmt.Errorf("%s: %w", ctx, err)
 }

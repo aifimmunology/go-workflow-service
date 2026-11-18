@@ -162,4 +162,7 @@ func RemoveWorkflowTask(wkfl *model.Workflow, taskKey string) error {
 }
 
 // GetTask loads a task by id.
+// LoadWorkflow returns the stored workflow record.
+func LoadWorkflow(id uuid.UUID) (*model.Workflow, error) { return loadWorkflow(id) }
+
 func GetTask(id uuid.UUID) (*model.Task, error) { return loadTask(id) }

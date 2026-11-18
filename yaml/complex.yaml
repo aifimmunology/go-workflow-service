@@ -13,7 +13,7 @@ tasks:
     payload:
       value: ${base_val}
       user: ${user}
-    timeout: 30
+    timeoutMinutes: 30
     tags:
       step: initialize
     alwaysRun: true
@@ -25,7 +25,7 @@ tasks:
     payload:
       computed: ${workflow.data.base_value}
       userName: ${tasks.init.payload.user.name}
-    timeout: 60
+    timeoutMinutes: 60
     tags:
       step: compute
     alwaysRun: false
@@ -38,7 +38,7 @@ tasks:
       summary: "Final value is: ${tasks.compute.tags.final_summary}"
       details: ${tasks.compute.payload.computed}
       user: ${tasks.compute.payload.userName}
-    timeout: 30
+    timeoutMinutes: 30
     tags:
       step: finalize
     alwaysRun: false

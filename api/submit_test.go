@@ -188,3 +188,88 @@ func TestResumeAndResetEndpoints(t *testing.T) {
 		t.Errorf("reset with bad id: %d", w.Code)
 	}
 }
+
+const sampleYAML = `
+name: sample-${sample}
+class: demo
+tasks:
+  - key: fetch
+    executor: HTTP
+    retry: {maxAttempts: 2}
+    payload:
+      url: http://example.com/${sample}
+  - key: sub
+    executor: Workflow
+    dependsOn: [fetch]
+    payload:
+      workflow:
+        name: per-sample
+        tasks:
+          - key: inner
+            executor: HTTP
+            payload:
+              url: http://example.com/${sample}/inner
+`
+
+func TestSubmitYAML(t *testing.T) {
+	st := newStores(t)
+	h := api.NewRouter(st)
+
+	w := do(t, h, "POST", "/workflow/submit?var.sample=s1", "", sampleYAML)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("submit: %d %s", w.Code, w.Body)
+	}
+	var wf model.Workflow
+	json.Unmarshal(w.Body.Bytes(), &wf)
+	if wf.Name != "sample-s1" || wf.Status != model.StatusReady || len(wf.TaskIds) != 2 {
+		t.Errorf("workflow: %+v", wf)
+	}
+	if strings.Contains(w.Body.String(), "claimedBy") {
+		t.Errorf("lease fields leaked: %s", w.Body)
+	}
+	// parent + inline child: two workflows, three tasks
+	if n := count(t, st.Workflows); n != 2 {
+		t.Errorf("%d workflows, want 2 (the parent and its inline child)", n)
+	}
+	if n := count(t, st.Tasks); n != 3 {
+		t.Errorf("%d tasks, want 3", n)
+	}
+}
+
+func TestSubmitYAMLRejectsBadDefinitions(t *testing.T) {
+	st := newStores(t)
+	h := api.NewRouter(st)
+	for name, c := range map[string]struct{ path, body, want string }{
+		"missing variable":  {"/workflow/submit", sampleYAML, "template variables"},
+		"misspelt field":    {"/workflow/submit", "name: x\ntaks: []\n", "taks"},
+		"unknown executor":  {"/workflow/submit", "name: x\ntasks:\n  - key: a\n    executor: Nope\n", "Nope"},
+		"inner bad payload": {"/workflow/submit?var.sample=s", strings.Replace(sampleYAML, "executor: HTTP\n            payload", "executor: Nope\n            payload", 1), "inline workflow per-sample"},
+		"not yaml":          {"/workflow/submit", "a: [unterminated", "invalid"},
+	} {
+		w := do(t, h, "POST", c.path, "", c.body)
+		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), c.want) {
+			t.Errorf("%s: %d %s (want 400 mentioning %q)", name, w.Code, w.Body, c.want)
+		}
+	}
+	empty(t, st)
+	big := do(t, h, "POST", "/workflow/submit", "", "name: "+strings.Repeat("x", 2<<20))
+	if big.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("oversized definition: %d", big.Code)
+	}
+}
+
+func TestSubmitYAMLDryRun(t *testing.T) {
+	st := newStores(t)
+	h := api.NewRouter(st)
+	w := do(t, h, "POST", "/workflow/submit?dryRun=true&var.sample=s2", "", sampleYAML)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"valid":true`) ||
+		!strings.Contains(w.Body.String(), "http://example.com/s2/inner") {
+		t.Fatalf("dry run: %d %s", w.Code, w.Body)
+	}
+	empty(t, st)
+	bad := do(t, h, "POST", "/workflow/submit?dryRun=true", "", "name: x\ntasks:\n  - key: a\n    executor: Nope\n")
+	if bad.Code != http.StatusBadRequest {
+		t.Errorf("dry run of an invalid definition: %d %s", bad.Code, bad.Body)
+	}
+	empty(t, st)
+}

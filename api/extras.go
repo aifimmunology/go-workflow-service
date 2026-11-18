@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/aifimmunology/go-interlocutor"
+	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/aifimmunology/go-workflow-service/model"
@@ -119,6 +121,70 @@ func workflowEvents(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// statusOf maps an engine error to an HTTP status.
+func statusOf(err error) int {
+	switch interlocutor.KindOf(err) {
+	case interlocutor.KindNotFound:
+		return http.StatusNotFound
+	case interlocutor.KindConflict:
+		return http.StatusConflict
+	case interlocutor.KindBadRequest, interlocutor.KindValidation:
+		return http.StatusBadRequest
+	}
+	return http.StatusInternalServerError
+}
+
+// maxDefinitionBytes bounds a submitted definition.
+const maxDefinitionBytes = 1 << 20
+
+// workflowSubmit: POST /workflow/submit takes a workflow definition as YAML (or
+// JSON), with ${name} variables filled from `var.name=value` query parameters,
+// and creates the workflow exactly as POST /workflow does. With dryRun=true it
+// validates the definition and creates nothing, answering with the definition
+// as it would be submitted (variables replaced).
+func workflowSubmit(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxDefinitionBytes))
+	if err != nil {
+		writeErr(w, http.StatusRequestEntityTooLarge,
+			fmt.Sprintf("the definition must be at most %d bytes", maxDefinitionBytes))
+		return
+	}
+	vars := map[string]any{}
+	for k, v := range r.URL.Query() {
+		if name, ok := strings.CutPrefix(k, "var."); ok && name != "" && len(v) > 0 {
+			vars[name] = v[0]
+		}
+	}
+	wf, err := run.ParseWorkflowYAML(body, vars)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if r.URL.Query().Get("dryRun") == "true" {
+		resolved, _ := json.Marshal(wf) // as submitted, before the engine rewrites inline children
+		if err := run.DryRunWorkflow(wf); err != nil {
+			writeErr(w, statusOf(err), err.Error())
+			return
+		}
+		fmt.Fprintf(w, `{"valid":true,"workflow":%s}`, resolved)
+		return
+	}
+	if err := run.CreateWorkflow(wf); err != nil {
+		writeErr(w, statusOf(err), err.Error())
+		return
+	}
+	run.WakeMonitors()
+	out, err := run.LoadWorkflow(wf.Id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	hideInternals(r, out)
+	w.WriteHeader(http.StatusCreated)
+	json.NewEncoder(w).Encode(out)
+}
+
 // workflowRestart returns the handler for POST /workflow/{id}/resume and
 // /reset.
 func workflowRestart(op func(uuid.UUID) (*model.Workflow, error)) http.HandlerFunc {
@@ -130,16 +196,7 @@ func workflowRestart(op func(uuid.UUID) (*model.Workflow, error)) http.HandlerFu
 		}
 		wf, err := op(id)
 		if err != nil {
-			code := http.StatusInternalServerError
-			switch interlocutor.KindOf(err) {
-			case interlocutor.KindNotFound:
-				code = http.StatusNotFound
-			case interlocutor.KindConflict:
-				code = http.StatusConflict
-			case interlocutor.KindBadRequest:
-				code = http.StatusBadRequest
-			}
-			writeErr(w, code, err.Error())
+			writeErr(w, statusOf(err), err.Error())
 			return
 		}
 		hideInternals(r, wf)

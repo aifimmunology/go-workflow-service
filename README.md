@@ -66,14 +66,105 @@ deploy it you have to add the explicit allow yourself, e.g.
 files. `PORT` alone does not open the service up. The same applies to platforms that inject
 `PORT` (Cloud Run and the like): set `WORKFLOW_LISTEN` there as well.
 
+## Defining workflows
+
+A workflow is a YAML (or JSON) document. Tasks run as soon as the tasks they `dependsOn` have
+succeeded, so tasks with no dependency between them run in parallel.
+
+```yaml
+name: "sample-${sample}"            # ${name} is filled in when you submit (see below)
+class: demo                         # optional; a monitor can be limited to one class
+tags: {team: bioinformatics}
+data: {sample: "${sample}"}         # optional initial workflow data
+tasks:
+  - key: fetch                      # unique within the workflow
+    executor: HTTP
+    timeoutMinutes: 5
+    retry: {maxAttempts: 3}         # see "Retries, resume and reset"
+    payload:                        # what the executor needs; see its section
+      method: POST
+      url: "https://api.example.com/samples/${sample}"
+      headers: {Authorization: "Bearer $WORKFLOW_SECRET_API_TOKEN"}
+  - key: wait
+    executor: HTTPPoller
+    dependsOn: [fetch]
+    payload:
+      url: "https://api.example.com/samples/${sample}/status"
+      success: ["$.state == \"done\""]
+      failure: ["$.state == \"error\""]
+      intervalSeconds: 30
+  - key: cleanup
+    executor: HTTP
+    dependsOn: [wait]
+    alwaysRun: true                 # run even if a dependency failed
+    canFail: true                   # and don't fail the workflow if this fails
+    payload: {method: DELETE, url: "https://api.example.com/samples/${sample}"}
+```
+
+Workflow fields: `name`, `class`, `status` (`Ready` by default, or `Paused` to create it without running it),
+`tags`, `data`, `tasks`. Task fields: `key`, `executor`, `payload`, `dependsOn`, `alwaysRun`, `canFail`,
+`timeoutMinutes`, `expectedRunMinutes`, `retry`, `tags`, `data`. A field the service does not know is an
+error, so a misspelt `dependsOn` is caught when you submit and not ignored. Examples are in `yaml/`.
+
+**Executors.** `HTTP` and `HTTPPoller` are built in (they can only call hosts allowed by
+`WORKFLOW_HTTP_ALLOWED_HOSTS`), and `Workflow` runs a sub-workflow (below). `Argo` and any executor
+you register with `run.RegisterTaskRunner` come from contrib modules.
+
+**Variables.** `${name}` is replaced when the workflow is submitted, from the values you supply; a
+variable that is not supplied is an error. A value that is the whole of a string keeps its type
+(a number stays a number), otherwise it is inserted as text. Two forms are left alone and filled in as
+the workflow runs: `${workflow.data.some.field}` and `${tasks.<key>.data.some.field}` (and `.tags.`), so a
+task can use what an earlier task produced.
+
+### Sub-workflows
+
+A task with `executor: Workflow` runs another workflow as one step. Define it inline, with the same
+shape as a top-level workflow:
+
+```yaml
+- key: per-sample
+  executor: Workflow
+  dependsOn: [fetch]
+  payload:
+    workflow:
+      name: qc-and-align
+      tasks:
+        - {key: qc, executor: HTTP, payload: {url: "https://qc.example.com/${sample}"}}
+        - {key: align, executor: HTTP, dependsOn: [qc], payload: {url: "https://align.example.com/${sample}"}}
+```
+
+or point at one that already exists with `payload: {workflowId: <uuid>}`. An inline sub-workflow is
+created together with its parent (as a `Paused` workflow of its own, in a class no monitor serves) and
+the parent runs it when the task's turn comes. If any of it is invalid, the whole submission fails and
+nothing is created. Sub-workflows may nest up to 8 deep. They are fixed at submit time: how many there
+are and what they contain cannot depend on what an earlier task produces. A sub-workflow's
+`${workflow...}` and `${tasks...}` variables refer to the sub-workflow's own data and tasks, so pass
+values down with `${name}` submit variables. The task is not retried if the sub-workflow fails (a
+finished workflow cannot be run again): resume or reset the parent.
+
 ## Submitting workflows
 
-See `yaml/http.yaml`. The engine is `run.SubmitWorkflowFromYaml`.
+`POST /workflow/submit` takes a definition as the request body (YAML, or JSON), with variables as
+`var.NAME=value` query parameters:
 
-## Submitting over REST
+```
+curl -XPOST 'localhost:4880/workflow/submit?var.sample=s1' \
+     -H 'Content-Type: application/yaml' --data-binary @sample.yaml
+```
 
-`POST /workflow` takes the whole workflow, tasks inline (and optional `data`; a
-task may carry `data` too), exactly as in the YAML:
+It answers `201` with the created workflow (tasks and data are fetched from their own endpoints, or
+`GET /workflow/{id}/full`), or `400` with the reason: a YAML syntax error, an unknown field, a missing
+variable, an unknown executor, a dependency cycle, or a problem inside a sub-workflow. Definitions are
+limited to 1 MiB. Add `dryRun=true` to check a definition without keeping anything: it answers `200`
+with `{"valid": true, "workflow": ...}`, the definition as it would be submitted with variables
+replaced, or the same `400` errors.
+
+The service creates the data and the tasks first (in dependency order), then the workflow with their
+ids, then writes the workflow id into each task. If any step fails everything created so far is
+deleted again.
+
+`POST /workflow` takes the same thing as JSON, with no variables and no YAML (tasks inline, and
+optional `data`; a task may carry `data` too):
 
 ```
 curl -XPOST localhost:4880/workflow -d '{"name":"demo","tasks":[
@@ -81,14 +172,9 @@ curl -XPOST localhost:4880/workflow -d '{"name":"demo","tasks":[
   {"key":"a","executor":"HTTP","payload":{"url":"https://example.com/a"}}]}'
 ```
 
-The service creates the data and the tasks first (in dependency order), then
-the workflow with their ids (`taskIds`, `outputDataId`), then writes the
-workflow id into each task, and defaults the status (`Ready`; `Paused` is the
-only other allowed at creation). If any step fails (unknown executor,
-dependency cycle, bad status, a store error) everything created so far is
-deleted again and the request fails with the reason. `POST /task` does the
-same for a task's `data`. Inline `tasks` and `data` are accepted on create
-only, and are never echoed back; use the task and data endpoints afterwards.
+Inline sub-workflows work there too. `POST /task` does the same for a task's `data`. Inline `tasks` and
+`data` are accepted on create only, and are never echoed back; use the task and data endpoints
+afterwards. The status defaults to `Ready`; `Paused` is the only other one allowed at creation.
 
 ## Retries, resume and reset
 

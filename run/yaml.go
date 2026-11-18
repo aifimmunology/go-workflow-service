@@ -1,8 +1,8 @@
 package run
 
 import (
+	"bytes"
 	"fmt"
-	"io"
 	"maps"
 	"os"
 	"reflect"
@@ -38,29 +38,41 @@ var (
 func ParseWorkflowFromYaml(
 	yamlPath string,
 	templateVars map[string]any) (*workflow.Workflow, error) {
-	//Do template var substitution
-	//Then take the resulting bytes and yaml that sh*t into a workflow struct
-	//then return it
-	f, err := os.Open(yamlPath)
+	b, err := os.ReadFile(yamlPath)
 	if err != nil {
-		return nil, fmt.Errorf("failed to open yaml file: %w", err)
+		return nil, fmt.Errorf("failed to read yaml file %s: %w", yamlPath, err)
 	}
-	defer f.Close()
-	if b, re := io.ReadAll(f); re != nil {
-		return nil, fmt.Errorf("failed to read yaml file %s: %w", yamlPath, re)
-	} else {
-		nb, rte := ReplaceTemplateVarsOptimized(b, templateVars)
-		if rte != nil {
-			return nil, fmt.Errorf("Failed to replace template variables in %s: %s",
-				yamlPath,
-				rte.Error())
-		}
-		wf := workflow.Workflow{}
-		if err := yaml.Unmarshal(nb, &wf); err != nil {
-			return nil, fmt.Errorf("failed to unmarshal yaml from %s: %w", yamlPath, err)
-		}
-		return &wf, nil
+	wf, err := ParseWorkflowYAML(b, templateVars)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", yamlPath, err)
 	}
+	return wf, nil
+}
+
+// ParseWorkflowYAML turns a workflow definition (YAML, or JSON, which YAML
+// includes) into a Workflow without saving it. ${name} is replaced from
+// templateVars first; ${workflow...} and ${tasks...} are left for run time; any
+// other variable is an error. Fields the definition does not know are errors
+// too, so a misspelt `dependsOn` or `retry` is caught here and not ignored.
+func ParseWorkflowYAML(b []byte, templateVars map[string]any) (*workflow.Workflow, error) {
+	var syntax any
+	if err := yaml.Unmarshal(b, &syntax); err != nil {
+		return nil, fmt.Errorf("invalid workflow definition: %w", err)
+	}
+	if _, ok := syntax.(map[string]any); !ok {
+		return nil, fmt.Errorf("invalid workflow definition: the document must be a mapping with a name and tasks")
+	}
+	nb, err := ReplaceTemplateVarsOptimized(b, templateVars)
+	if err != nil {
+		return nil, fmt.Errorf("could not replace template variables: %w", err)
+	}
+	wf := workflow.Workflow{}
+	dec := yaml.NewDecoder(bytes.NewReader(nb))
+	dec.KnownFields(true)
+	if err := dec.Decode(&wf); err != nil {
+		return nil, fmt.Errorf("invalid workflow definition: %w", err)
+	}
+	return &wf, nil
 }
 
 func ReplaceTemplateVarsOptimized(

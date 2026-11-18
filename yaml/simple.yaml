@@ -10,7 +10,7 @@ tasks:
     executor: HTTP
     payload:
       message: ${input_var}
-    timeout: 60
+    timeoutMinutes: 60
     tags:
       type: "echo"
     alwaysRun: true
