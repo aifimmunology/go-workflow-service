@@ -1,7 +1,7 @@
 # Status and remaining work
 
 ## Done
-- No dependency on any private module; the only aifimmunology module required is go-interlocutor (via local `replace` until tagged).
+- No dependency on any private module; the only aifimmunology module required is go-interlocutor (public, tagged v0.0.1).
 - CRUD on go-interlocutor + SQLite (`store/`, `api/`); MongoDB in `contrib/mongo`.
 - The engine (`run/`) now persists through `store.Stores` directly. The HTTP self-calls, ledger/tracer coupling, GCP logging/Pub/Sub and the `run`-as-library surface are removed.
 - Core executors: `HTTP`, `HTTPPoller` (headers, `$WORKFLOW_SECRET_*`, host allowlist), `Workflow`. Argo is `contrib/argo`.
@@ -14,7 +14,7 @@ GoLambda / GithubLambda / CloudRun / CloudBuild / Hera executors, Argo "lambda" 
 ## Remaining
 1. **Authentication**: deliberately absent (anonymous + skip-authorize, documented in README); the service listens on loopback unless `WORKFLOW_LISTEN` says otherwise. Whether to ship a reference Authenticate/Authorize is undecided.
 2. Leases are verified on SQLite only (not Postgres or MongoDB); lease times are compared as UTC.
-3. **Publishing**: tag a new root version (the contrib modules pin v0.0.1, which predates much of this), then tag `contrib/argo` and `contrib/mongo` (see RELEASING.md). CI is written but fails until go-interlocutor is public (see the note in `.github/workflows/ci.yml`).
+3. **Publishing**: tag a new root version (the contrib modules pin v0.0.1, which predates much of this), then tag `contrib/argo` and `contrib/mongo` (see RELEASING.md).
 4. **Retention**: nothing deletes finished workflows, tasks or data.
 5. Task writes are not fenced by the lease (workflow writes are), so a task can run twice after a monitor stops; tasks should be idempotent.
 6. Deferred on purpose: `forEach` fan-out (sub-workflows whose number depends on run-time data).
