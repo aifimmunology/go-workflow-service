@@ -10,6 +10,8 @@ github.com/aifimmunology/go-interlocutor v0.0.1 h1:khiZalneN08tApp16r0h74GpzUgGc
 github.com/aifimmunology/go-interlocutor v0.0.1/go.mod h1:yX3Khyz50t4gc4vXI8iY+U9ZMiJFkDNK+6qbCsBDMH8=
 github.com/aifimmunology/go-interlocutor/store/sqlstore v0.0.1 h1:qxKiMM1a5UWDnoQ3t6UwWDinvQOwrPygdljdmWo7VU4=
 github.com/aifimmunology/go-interlocutor/store/sqlstore v0.0.1/go.mod h1:xvloWE4YZ5of2vMNmAQmb+o6XFY/HsRbrEkFOmcxihA=
+github.com/aifimmunology/go-interlocutor/store/sqlstore v0.0.2 h1:YBDBhem3ZMBpC8ErsUpyOsx61FOwh7L3r3i/vahBdMw=
+github.com/aifimmunology/go-interlocutor/store/sqlstore v0.0.2/go.mod h1:c4V88yGIZa7yJ+z4F4CyDexAPsbf1aW/vECP8Fhv5NU=
 github.com/creack/pty v1.1.9/go.mod h1:oKZEueFk5CKHvIhNR5MUki03XCEU+Q6VDXinZuGJ33E=
 github.com/dustin/go-humanize v1.0.1 h1:GzkhY7T5VNhEkwH0PVJgjz+fX1rhBrR7pRT3mDkpeCY=
 github.com/dustin/go-humanize v1.0.1/go.mod h1:Mu1zIs6XwVuF/gI1OepvI0qD18qycQx+mFykh5fBlto=
